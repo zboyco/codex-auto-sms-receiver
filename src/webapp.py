@@ -238,7 +238,20 @@ def create_app(
             row["credential_account_hint"] = (credential or {}).get("account_hint")
             recent = latest_jobs.get(email_key)
             row["recent_task"] = _safe_recent_task((recent or {}).get("job"))
+            if row.get("codex_status") == "pending":
+                # 旧任务仍在执行时避免重复派发，结束后只展示新素材的待处理状态。
+                task = row["recent_task"] or {}
+                if task.get("status") in {"queued", "running", "retry_wait", "stopping"}:
+                    row["codex_status"] = task["status"]
+                    row["codex_message"] = task.get("message") or ""
+                else:
+                    row["recent_task"] = None
         return rows
+
+    def _account_succeeded(account: dict) -> bool:
+        """已有凭证仍可导出，但不代表新导入的素材已经登录成功。"""
+        status = str(account.get("codex_status") or "").lower()
+        return status == "success" or (status != "pending" and bool(account.get("has_credential")))
 
     def _integration_account_status(email: str) -> dict | None:
         account = mailbox_store.get_secret(email=email)
@@ -263,7 +276,8 @@ def create_app(
         state_aliases = {
             "success": "ready" if credential_ready else "completed",
             "completed": "ready" if credential_ready else "completed",
-            "pending": "queued",
+            # WebUI 的待处理素材尚未提交任务，集成接口仍需允许首次提交。
+            "pending": "queued" if (recent or {}).get("status") else "idle",
         }
         state = state_aliases.get(raw_state, raw_state)
         if credential_ready:
@@ -565,11 +579,7 @@ def create_app(
                 for a in accounts
                 if str(a.get("codex_status") or "").lower() in {"queued", "running", "retry_wait", "stopping"}
             )
-            success = sum(
-                1
-                for a in accounts
-                if a.get("has_credential") or str(a.get("codex_status") or "").lower() == "success"
-            )
+            success = sum(1 for a in accounts if _account_succeeded(a))
             counts = {
                 "total": total,
                 "failed": failed,
@@ -676,15 +686,19 @@ def create_app(
         size = max(1, min(500, size))
 
         def _matches(acc: dict[str, Any]) -> bool:
-            st = str(acc.get("codex_status") or "pending").lower()
+            st = str(acc.get("codex_status") or "").lower()
             has_cred = bool(acc.get("has_credential") or acc.get("credential_id"))
-            if flt == "success" and not (has_cred or st == "success"):
+            if flt == "success" and not _account_succeeded(acc):
                 return False
             if flt == "failed" and (has_cred or st not in {"failed", "stopped", "deactivated"}):
                 return False
             if flt == "active" and st not in {"queued", "running", "retry_wait", "stopping"}:
                 return False
-            if flt == "pending" and (has_cred or st in {"queued", "running", "retry_wait", "stopping", "failed", "stopped", "deactivated"}):
+            if flt == "pending" and (
+                not acc.get("otp_ready")
+                or (has_cred and st != "pending")
+                or st in {"queued", "running", "retry_wait", "stopping", "failed", "stopped", "deactivated"}
+            ):
                 return False
             if query:
                 haystack = " ".join(
@@ -994,14 +1008,10 @@ def create_app(
             return jsonify({"ok": False, "error": "下载前必须明确确认"}), 400
         return None
 
-    @app.get("/api/artifacts/credentials/<artifact_id>/download")
-    def download_credential(artifact_id: str):
-        blocked = _download_guard()
-        if blocked is not None:
-            return blocked
-        path = artifact_store.credential_file(artifact_id)
-        if path is None:
-            return jsonify({"ok": False, "error": "凭证文件不存在"}), 404
+    def _single_credential_download(path: Path):
+        """单条 Codex 下载保留原文件名，其他格式使用同一套凭证转换逻辑。"""
+        if request.args.getlist("format") not in ([], ["codex_json"]):
+            return _formatted_credential_download([(path, path.name)], scope=path.stem)
         return send_file(
             path,
             mimetype="application/json",
@@ -1011,6 +1021,20 @@ def create_app(
             etag=False,
             max_age=0,
         )
+
+    @app.get("/api/artifacts/credentials/<artifact_id>/download")
+    def download_credential(artifact_id: str):
+        blocked = _download_guard()
+        if blocked is not None:
+            return blocked
+        # 未指定格式时仍允许下载回执等原始记录，格式转换仅接受可导出的凭证。
+        if "format" in request.args:
+            path = artifact_store.exportable_credential_file(artifact_id)
+        else:
+            path = artifact_store.credential_file(artifact_id)
+        if path is None:
+            return jsonify({"ok": False, "error": "凭证文件不存在或不可导出"}), 404
+        return _single_credential_download(path)
 
     @app.get("/api/accounts/<account_id>/credential/download")
     def download_account_credential(account_id: str):
@@ -1030,15 +1054,7 @@ def create_app(
         )
         if path is None:
             return jsonify({"ok": False, "error": "该账号的 OAuth 凭证不可用"}), 404
-        return send_file(
-            path,
-            mimetype="application/json",
-            as_attachment=True,
-            download_name=path.name,
-            conditional=False,
-            etag=False,
-            max_age=0,
-        )
+        return _single_credential_download(path)
 
     @app.get("/api/artifacts/logs/<artifact_id>/download")
     def download_log(artifact_id: str):
@@ -1119,7 +1135,8 @@ def create_app(
         result["recent_task"] = _safe_recent_task(latest_job)
         return jsonify({"ok": True, **result})
 
-    def _zip_bytes(rows) -> bytes:
+    def _check_download_size(rows):
+        """整库导出在读取文件内容前检查总量，避免转换时占用过多内存。"""
         if not rows:
             raise ValueError("没有可打包的文件")
         total_size = 0
@@ -1130,6 +1147,9 @@ def create_app(
                 continue
         if total_size > 128 * 1024 * 1024:
             raise OverflowError("归档文件总量超过 128MB，请单独下载")
+
+    def _zip_bytes(rows) -> bytes:
+        _check_download_size(rows)
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for path, relative in rows:
@@ -1388,6 +1408,8 @@ def create_app(
     def _credential_export_content(
         rows: list[tuple[Path, str]], formats: list[str], *, scope: str
     ) -> tuple[bytes, str, str]:
+        if "original" in formats:
+            raise ValueError("凭证导出仅支持 Codex JSON 和 Sub2API")
         parts: dict[str, bytes] = {}
         if "codex_json" in formats:
             parts["codex-json.zip"] = _zip_bytes(rows)
@@ -1408,6 +1430,19 @@ def create_app(
             for part_name, content in parts.items():
                 archive.writestr(part_name, content)
         return buffer.getvalue(), f"{scope}-multi-format.zip", "application/zip"
+
+    def _formatted_credential_download(rows: list[tuple[Path, str]], *, scope: str):
+        """按指定格式直接下载，不改变单条和整库下载的历史记录行为。"""
+        try:
+            formats = _normalize_export_formats(
+                {"formats": request.args.getlist("format")}, default="codex_json"
+            )
+            if "codex_json" not in formats:
+                _check_download_size(rows)
+            content, filename, mimetype = _credential_export_content(rows, formats, scope=scope)
+        except (ValueError, OverflowError) as exc:
+            return _selection_error(exc)
+        return _bytes_download(content, filename=filename, mimetype=mimetype)
 
     @app.get("/api/exports")
     def list_export_history():
@@ -1896,14 +1931,15 @@ def create_app(
             return _selection_error(exc)
 
     @app.get("/api/artifacts/credentials.zip")
+    @app.get("/api/artifacts/credentials/download")
     def download_all_credentials():
         blocked = _download_guard()
         if blocked is not None:
             return blocked
-        return _zip_download(
-            artifact_store.exportable_credential_files(),
-            filename="codex-credentials.zip",
-        )
+        rows = artifact_store.exportable_credential_files()
+        if "format" in request.args:
+            return _formatted_credential_download(rows, scope="all-credentials")
+        return _zip_download(rows, filename="codex-credentials.zip")
 
     @app.post("/api/artifacts/credentials/selected.zip")
     def download_selected_credentials():
@@ -1926,8 +1962,6 @@ def create_app(
             return _selection_error(exc)
         try:
             formats = _normalize_export_formats(data or {}, default="codex_json")
-            if "original" in formats:
-                raise ValueError("凭证导出仅支持 Codex JSON 和 Sub2API")
             content, filename, mimetype = _credential_export_content(
                 rows, formats, scope="selected-credentials"
             )

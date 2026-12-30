@@ -138,6 +138,33 @@ def test_pipeline_honors_concurrency_and_retries_only_transient_failures(tmp_pat
     assert "https://mail.test" not in state_text
 
 
+def test_reimport_during_login_keeps_new_material_pending(tmp_path: Path):
+    """旧任务结束后仍能用新导入的素材运行下一批。"""
+    store, emails = _mailboxes(tmp_path, count=1)
+    manager = CodexJobManager(_settings(tmp_path), store)
+    manager.availability = lambda: {"available": True, "reason": ""}
+    used_urls = []
+
+    def handler(task):
+        """模拟任务执行中更新同一邮箱的取码地址。"""
+        used_urls.append(task["mailbox"]["code_url"])
+        if len(used_urls) == 1:
+            store.import_text("code_url", f"{emails[0]}----https://mail.test/reimport")
+        return {
+            "dispatch_id": task["dispatch_id"],
+            "job_id": task["job_id"],
+            "attempt": task["attempt"],
+            "result": {"ok": True, "status": "success", "file_path": str(tmp_path / "demo.json")},
+        }
+
+    _install_fake_workers(manager, handler=handler, worker_count=1)
+    for expected in ("pending", "success"):
+        pipeline = manager.start_batch(emails)
+        _wait_for(lambda: not manager.pipeline_overview(pipeline["id"])["active"])
+        assert store.list_accounts()[0]["codex_status"] == expected
+    assert used_urls == ["https://mail.test/0", "https://mail.test/reimport"]
+
+
 def test_reauth_pipeline_skips_phone_mode_and_preserves_phone_state(tmp_path: Path):
     mailbox_store, emails = _mailboxes(tmp_path, count=1)
     mailbox_store.update_codex(

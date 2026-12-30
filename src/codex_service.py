@@ -215,9 +215,21 @@ class CodexJobManager:
             os.fsync(handle.fileno())
         os.replace(temporary, self._state_path)
 
+    def _update_mailbox_status(
+        self, job: dict[str, Any], *, status: str, message: str, credential_path: str | None = None
+    ) -> None:
+        """仅回写任务入队时的素材，兼容未记录导入时间的旧任务。"""
+        self.mailbox_store.update_codex(
+            str(job.get("email") or ""),
+            status=status,
+            message=message,
+            credential_path=credential_path,
+            expected_imported_at=job.get("mailbox_imported_at"),
+        )
+
     def _recover_interrupted(self) -> None:
         changed = False
-        restarted_emails: list[str] = []
+        restarted_jobs: dict[str, dict[str, Any]] = {}
         paused_to_restore: list[tuple[str, int, dict[str, dict[str, Any]]]] = []
         with self._lock:
             paused_pipeline_ids = {
@@ -253,8 +265,8 @@ class CodexJobManager:
                         finished_at=_now(),
                     )
                     email = str(job.get("email") or "").strip()
-                    if email and email not in restarted_emails:
-                        restarted_emails.append(email)
+                    if email:
+                        restarted_jobs[email] = job
                     changed = True
             for pipeline_id, pipeline in self._pipelines.items():
                 if str(pipeline.get("status") or "") == "paused":
@@ -288,15 +300,15 @@ class CodexJobManager:
                     changed = True
             if changed:
                 self._persist_locked()
-        for email in restarted_emails:
+        for email, job in restarted_jobs.items():
             existing = self.mailbox_store.get_secret(email=email)
             if existing and (
                 str(existing.get("codex_status") or "").lower() == "success"
                 or bool(existing.get("credential_path"))
             ):
                 continue
-            self.mailbox_store.update_codex(
-                email,
+            self._update_mailbox_status(
+                job,
                 status="failed",
                 message="服务重启中断了上一次任务",
             )
@@ -318,6 +330,7 @@ class CodexJobManager:
 
     def _public_job(self, item: dict) -> dict:
         row = deepcopy(item)
+        row.pop("mailbox_imported_at", None)
         current_log = row.pop("log_path", None)
         log_paths = row.pop("log_paths", [])
         credential_path = row.pop("credential_path", None)
@@ -544,6 +557,7 @@ class CodexJobManager:
                 "id": job_id,
                 "pipeline_id": pipeline_id,
                 "account_id": mailbox.get("id"),
+                "mailbox_imported_at": mailbox.get("imported_at") or "",
                 "email": mailbox.get("email"),
                 "source": mailbox.get("source"),
                 "status": "queued",
@@ -714,6 +728,8 @@ class CodexJobManager:
             job["tried_proxies"] = tried[-10:]
         job.update(
             status="running",
+            # 重启后恢复暂停队列时会重新读取素材，以本次实际派发的版本为准。
+            mailbox_imported_at=mailbox.get("imported_at") or "",
             stage="重新登录刷新凭证" if job.get("reauth") else "登录与授权",
             message=(
                 f"正在重新登录刷新凭证（第 {attempt}/{job['max_attempts']} 次）"
@@ -729,8 +745,8 @@ class CodexJobManager:
             log_path=str(log_path),
         )
         job.setdefault("log_paths", []).append(str(log_path))
-        self.mailbox_store.update_codex(
-            str(job.get("email") or ""),
+        self._update_mailbox_status(
+            job,
             status="running",
             message=(
                 f"正在重新登录刷新凭证（第 {attempt}/{job['max_attempts']} 次）"
@@ -902,8 +918,8 @@ class CodexJobManager:
                 attempt_finished_at=_now(),
                 finished_at=_now(),
             )
-            self.mailbox_store.update_codex(
-                str(job.get("email") or ""),
+            self._update_mailbox_status(
+                job,
                 status="success",
                 message=message[:500],
                 credential_path=credential_path,
@@ -931,9 +947,7 @@ class CodexJobManager:
                 attempt_finished_at=_now(),
                 finished_at=_now(),
             )
-            self.mailbox_store.update_codex(
-                str(job.get("email") or ""), status=status, message=message[:500]
-            )
+            self._update_mailbox_status(job, status=status, message=message[:500])
             return
 
         failure_code, retryable, minimum_delay = self._failure_info(message, status, http_status)
@@ -1041,8 +1055,8 @@ class CodexJobManager:
                 attempt_finished_at=_now(),
                 finished_at=None,
             )
-            self.mailbox_store.update_codex(
-                str(job.get("email") or ""),
+            self._update_mailbox_status(
+                job,
                 status="retry_wait",
                 message=f"临时失败，等待第 {int(job.get('attempt') or 0)+1}/{job['max_attempts']} 次执行",
             )
@@ -1059,9 +1073,7 @@ class CodexJobManager:
             attempt_finished_at=_now(),
             finished_at=_now(),
         )
-        self.mailbox_store.update_codex(
-            str(job.get("email") or ""), status="failed", message=message[:500]
-        )
+        self._update_mailbox_status(job, status="failed", message=message[:500])
 
     def _run_pipeline(self, pipeline_id: str, mailboxes: dict[str, dict[str, Any]]) -> None:
         inflight: dict[str, dict[str, Any]] = {}
@@ -1102,8 +1114,8 @@ class CodexJobManager:
                                 next_retry_at=None,
                                 finished_at=_now(),
                             )
-                            self.mailbox_store.update_codex(
-                                str(job.get("email") or ""),
+                            self._update_mailbox_status(
+                                job,
                                 status="stopped",
                                 message="流水线停止前尚未执行",
                             )
@@ -1356,8 +1368,8 @@ class CodexJobManager:
                     attempt_finished_at=now,
                     finished_at=now,
                 )
-                self.mailbox_store.update_codex(
-                    str(job.get("email") or ""),
+                self._update_mailbox_status(
+                    job,
                     status="failed",
                     message="流水线强制暂停，运行中的账号已判定失败",
                 )
@@ -1461,8 +1473,8 @@ class CodexJobManager:
                             attempt_finished_at=now,
                             finished_at=now,
                         )
-                        self.mailbox_store.update_codex(
-                            str(job.get("email") or ""),
+                        self._update_mailbox_status(
+                            job,
                             status="stopped",
                             message="已强制停止",
                         )

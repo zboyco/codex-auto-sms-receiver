@@ -294,6 +294,7 @@ class MailboxStore:
         return None
 
     def import_text(self, source: str, text: str) -> dict:
+        """按邮箱合并有效素材，每次导入都标为待处理，保留已归档凭证和导出记录。"""
         source = str(source or "").strip().lower()
         if source not in {"auto", "outlook", "generic_api", "code_url", "password_totp"}:
             raise ValueError("source 仅支持 auto / outlook / generic_api / code_url / password_totp")
@@ -415,10 +416,7 @@ class MailboxStore:
                 record = existing or {
                     "id": account_id,
                     "email": email,
-                    "imported_at": now,
                     "created_at": now,
-                    "codex_status": "",
-                    "codex_message": "",
                     "credential_path": None,
                     "sale_status": "unsold",
                     "sold_at": None,
@@ -439,6 +437,9 @@ class MailboxStore:
                 item_source = item.get("source") or source
                 record.update(item)
                 record["source"] = item_source
+                record["imported_at"] = now
+                record["codex_status"] = "pending"
+                record["codex_message"] = ""
                 record["updated_at"] = now
                 records[account_id] = record
                 if existing:
@@ -633,12 +634,18 @@ class MailboxStore:
         credential_path: str | None = None,
         phone_verified: bool | None = None,
         phone_number: str | None = None,
+        expected_imported_at: str | None = None,
     ) -> bool:
+        """在锁内核对任务使用的素材，账号已删除或重新导入时跳过旧任务的回写。"""
         with self._lock:
             records = self._read(readonly=True)
             account_id = self._id(email)
             existing = records.get(account_id)
             if existing is None:
+                return False
+            if expected_imported_at is not None and expected_imported_at != (
+                existing.get("imported_at") or ""
+            ):
                 return False
             record = deepcopy(existing)
             record["codex_status"] = status

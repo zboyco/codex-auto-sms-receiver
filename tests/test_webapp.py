@@ -796,6 +796,49 @@ def test_import_then_start_codex(workspace_path: Path):
     assert codex.jobs[0]["email"] == "owner@example.com"
 
 
+def test_reimport_returns_accounts_to_pending_without_removing_credentials(workspace_path: Path):
+    """新旧素材合并后均可待处理，旧任务和凭证不会干扰筛选或重复计数。"""
+    client, mailbox, codex = _client(workspace_path)
+    one = "one@example.com----https://mail.test/one"
+    two = "two@example.com----https://mail.test/two"
+    mailbox.import_text("code_url", f"{one}\n{two}")
+    before = mailbox.get_secret(email="one@example.com")
+    archive = workspace_path / "data" / "codex_accounts" / "one.json"
+    archive.parent.mkdir(exist_ok=True)
+    archive.write_text('{"email":"one@example.com","access_token":"fixture"}', encoding="utf-8")
+    mailbox.update_codex("one@example.com", status="success", credential_path=str(archive))
+    mailbox.record_exports([before["id"]])
+    mailbox.update_codex("two@example.com", status="failed", message="旧错误")
+    codex.jobs = [{"email": "two@example.com", "status": "failed", "stage": "执行失败"}]
+    assert client.get("/api/accounts?filter=pending").get_json()["total"] == 0
+
+    result = client.post(
+        "/api/accounts/import",
+        json={"source": "code_url", "text": f"{one}\n{one}\n{two}\nnew@example.com----https://mail.test/new\ninvalid"},
+    ).get_json()
+    assert (result["inserted"], result["updated"], result["invalid"]) == (1, 3, 1)
+    pending = client.get("/api/accounts?filter=pending").get_json()
+    assert pending["total"] == 3
+    assert pending["counts"]["success"] == pending["counts"]["failed"] == 0
+    assert client.get("/api/accounts?filter=success").get_json()["total"] == 0
+    assert client.get("/api/accounts?filter=failed").get_json()["total"] == 0
+    for row in pending["items"]:
+        assert row["codex_status"] == "pending"
+        assert row["codex_message"] == ""
+        assert row["recent_task"] is None
+    one_row = next(row for row in pending["items"] if row["id"] == before["id"])
+    assert one_row["has_credential"] and one_row["export_count"] == 1
+    saved = MailboxStore(workspace_path / "data").get_secret(account_id=before["id"])
+    assert saved["created_at"] == before["created_at"]
+    assert saved["imported_at"] > before["imported_at"]
+    assert saved["codex_status"] == "pending"
+    assert saved["credential_path"] == str(archive)
+    assert codex.pipeline["total"] == 0
+    mailbox.update_codex("one@example.com", status="success")
+    assert client.get("/api/accounts?filter=pending").get_json()["total"] == 2
+    assert client.get("/api/accounts?filter=success").get_json()["total"] == 1
+
+
 def test_import_code_url_then_start_codex(workspace_path: Path):
     client, mailbox, codex = _client(workspace_path)
     imported = client.post(
@@ -1035,8 +1078,11 @@ def test_index_supports_login_and_credential_export_without_sms(workspace_path: 
     assert 'id="clearCredentialSelection"' in html
     assert 'id="downloadSelectedCredentials"' in html
     assert "/api/artifacts/credentials/selected/export" in html
-    assert 'data-credential-export-format value="sub2api"' in html
-    assert 'data-seller-export-format value="sub2api"' in html
+    for group in ("credential", "seller"):
+        checked = re.findall(rf'data-{group}-export-format value="([^"]+)" checked', html)
+        assert checked == ["sub2api"]
+    assert "activeAccountFormatId='sub2api'" in html
+    assert "/credential/download?confirmed=1&format=sub2api" in html
     assert 'id="selectFilteredAccounts"' in html
     assert 'id="selectAllManageAccounts"' in html
     assert 'id="sellerPlanFilter"' in html
@@ -1215,6 +1261,48 @@ def test_artifact_listing_and_confirmed_downloads(workspace_path: Path):
     with zipfile.ZipFile(io.BytesIO(archive.data)) as zipped:
         assert zipped.namelist() == ["codex-owner@example.com.json"]
         assert b"download-secret" in zipped.read("codex-owner@example.com.json")
+
+
+def test_direct_credential_download_formats(workspace_path: Path):
+    """单条和整库下载按指定格式返回，保留权限检查且不新增导出历史。"""
+    client, mailbox, _ = _client(workspace_path)
+    mailbox.import_text("generic_api", "one@example.com----https://mail.test/one")
+    directory = workspace_path / "data" / "codex_accounts"
+    directory.mkdir(exist_ok=True)
+    for name in ("one", "two"):
+        document = {"type": "codex", "email": f"{name}@example.com", "access_token": name}
+        (directory / f"{name}.json").write_text(json.dumps(document), encoding="utf-8")
+    (directory / "receipt.json").write_text('{"type":"codex_cpa_callback"}', encoding="utf-8")
+    account = client.get("/api/accounts").get_json()["accounts"][0]
+    artifacts = client.get("/api/artifacts").get_json()["credentials"]
+    ids = {item["name"]: item["id"] for item in artifacts}
+    for url in (
+        f"/api/accounts/{account['id']}/credential/download",
+        f"/api/artifacts/credentials/{ids['one.json']}/download",
+    ):
+        assert client.get(url + "?format=sub2api").status_code == 400
+        response = client.get(url + "?confirmed=1&format=sub2api")
+        assert response.status_code == 200
+        assert "one-sub2api.json" in response.headers["Content-Disposition"]
+        assert response.get_json()["type"] == "sub2api-data"
+        assert [item["name"] for item in response.get_json()["accounts"]] == ["one@example.com"]
+        raw = client.get(url + "?confirmed=1&format=codex_json")
+        assert raw.get_json()["type"] == "codex"
+
+    receipt = f"/api/artifacts/credentials/{ids['receipt.json']}/download?confirmed=1"
+    assert client.get(receipt).status_code == 200
+    assert client.get(receipt + "&format=sub2api").status_code == 404
+    all_url = "/api/artifacts/credentials/download"
+    assert client.get(all_url + "?format=sub2api").status_code == 400
+    assert client.get(all_url + "?confirmed=1&format=original").status_code == 400
+    all_export = client.get(all_url + "?confirmed=1&format=sub2api")
+    assert {item["name"] for item in all_export.get_json()["accounts"]} == {
+        "one@example.com", "two@example.com"
+    }
+    combined = client.get(all_url + "?confirmed=1&format=codex_json&format=sub2api")
+    with zipfile.ZipFile(io.BytesIO(combined.data)) as archive:
+        assert set(archive.namelist()) == {"codex-json.zip", "sub2api.json"}
+    assert client.get("/api/exports").get_json()["exports"] == []
 
 
 def test_selected_credential_archive_accepts_only_exportable_ids(workspace_path: Path):
