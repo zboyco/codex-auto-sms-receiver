@@ -4,14 +4,10 @@ import base64
 import binascii
 import hashlib
 import json
-import os
 import re
 import threading
-import time
 from collections import OrderedDict
-from copy import deepcopy
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
@@ -138,59 +134,6 @@ _SEVERITY = {
 _LEVEL_FILTERS = {"all", "problem", "trace", "debug", "info", "warn", "error", "fatal", "unknown"}
 _TIMELINE_LEVEL_FILTERS = {"important", "all", "problem", "warn", "info"}
 _ACCOUNT_LOG_NAME = re.compile(r"^codex-(?P<account_id>[0-9a-f]{24})-", re.IGNORECASE)
-
-_SMS_ACQUIRED = re.compile(
-    r"^\[SMS:(?P<provider>Hero|Getatext|HeroFallback)\]\s+acquired\s+"
-    r"country=(?P<country>[A-Za-z0-9]{1,5})\s+"
-    r"(?:price=(?P<price>auto|\d{1,12}(?:\.\d{1,8})?)|max_price=(?P<max_price>auto|\d{1,12}(?:\.\d{1,8})?))\s+"
-    r"(?:action=(?P<action>[A-Za-z0-9_-]{1,32})\s+)?activation_id=(?P<activation>[^,\s]{1,256})",
-    re.IGNORECASE,
-)
-_SMS_PHONE_ATTEMPT = re.compile(
-    r"^\[Codex\]\s+手机验证尝试\s+(?P<attempt>\d+)\s*/\s*(?P<maximum>\d+)"
-    r".*?activation_id=(?P<activation>[^,\s]{1,256}).*?号码=\+?(?P<phone>\d{7,15})",
-    re.IGNORECASE,
-)
-_SMS_SENT = re.compile(
-    r"^\[Codex\]\s+短信已发送.*?activation_id=(?P<activation>[^,\s]{1,256})",
-    re.IGNORECASE,
-)
-_SMS_TIMEOUT = re.compile(
-    r"^\[Codex\]\s+号码\s+\+?(?P<phone>\d{7,15})\s+在\s+\d+s\s+内未收到短信",
-    re.IGNORECASE,
-)
-_SMS_CODE_RECEIVED = re.compile(
-    r"(?:第\s*\d+\s*轮收到验证码(?:\s*[：:]\s*\d{4,8}\b|\s+activation_id=)|手机\s*OTP\s*收到)",
-    re.IGNORECASE,
-)
-_SMS_VALIDATE_FAILED = re.compile(r"^\[Codex\]\s+phone-otp/validate\s+失败\b", re.IGNORECASE)
-_SMS_VERIFIED = re.compile(r"^\[Codex\]\s+手机号验证通过\b", re.IGNORECASE)
-
-_SMS_STATUS: dict[str, tuple[str, str]] = {
-    "acquired": ("已取号", "号码已获取"),
-    "waiting_code": ("等待验证码", "短信请求已发送"),
-    "code_received": ("已收到验证码", "接码平台已收到验证码"),
-    "verified": ("验证成功", "手机号验证通过"),
-    "fraud_guard": ("风控拒绝", "OpenAI 风控拒绝"),
-    "session_invalid": ("登录会话失效", "需人工登录该账号完成手机验证后重跑"),
-    "number_in_use": ("号码已使用", "号码已被其他账号使用"),
-    "rate_limited": ("请求过多", "OpenAI 限制了验证请求"),
-    "send_rejected": ("发送被拒", "OpenAI 未接受短信发送请求"),
-    "sms_timeout": ("收码超时", "等待短信验证码超时"),
-    "code_rejected": ("验证码被拒", "OpenAI 未接受收到的验证码"),
-    "replaced": ("已换号", "当前号码已被新号码替换"),
-}
-_SMS_PENDING_STATUSES = {"acquired", "waiting_code", "code_received"}
-_SMS_FAILED_STATUSES = {
-    "fraud_guard",
-    "session_invalid",
-    "number_in_use",
-    "rate_limited",
-    "send_rejected",
-    "sms_timeout",
-    "code_rejected",
-    "replaced",
-}
 
 
 def _iso_timestamp(value: float) -> str:
@@ -332,180 +275,6 @@ def _event_timestamp(value: str) -> str:
     return value
 
 
-def _decimal_text(value: Decimal) -> str:
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text or "0"
-
-
-def _success_rate(verified: int, acquired: int) -> float:
-    return round((verified / acquired) * 100, 1) if acquired else 0.0
-
-
-def _set_sms_status(record: dict[str, Any], status: str, timestamp: str = "") -> None:
-    label, detail = _SMS_STATUS[status]
-    record["status"] = status
-    record["status_label"] = label
-    record["detail"] = detail
-    if status == "verified":
-        record["verified"] = True
-    if status in _SMS_FAILED_STATUSES or status == "verified":
-        record["completed_at"] = timestamp
-
-
-def _sms_rejection_status(body: str) -> str:
-    lowered = body.casefold()
-    if "invalid_state" in lowered or "sign-in session is no longer valid" in lowered:
-        return "session_invalid"
-    if "phone_number_in_use" in lowered or "phone number already in use" in lowered:
-        return "number_in_use"
-    if "rate_limit_exceeded" in lowered or "reason=send_limited" in lowered:
-        return "rate_limited"
-    if "fraud_guard" in lowered or "suspicious behavior" in lowered:
-        return "fraud_guard"
-    return "send_rejected"
-
-
-def _parse_sms_log(text: str, *, relative: str) -> tuple[list[dict[str, Any]], int]:
-    """Parse one dedicated OAuth log while keeping sensitive join keys internal."""
-
-    rows: list[dict[str, Any]] = []
-    by_activation: dict[str, dict[str, Any]] = {}
-    active: dict[str, Any] | None = None
-    cancel_errors = 0
-    acct_match = _ACCOUNT_LOG_NAME.match(Path(relative).name)
-    log_account_id = acct_match.group("account_id").lower() if acct_match else ""
-
-    for line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
-        if len(line) > 65536:
-            continue
-        matched_log = _LOG_RECORD.match(line)
-        if not matched_log:
-            continue
-        timestamp = _event_timestamp(matched_log.group("timestamp"))
-        body = matched_log.group("body")
-
-        matched = _SMS_ACQUIRED.match(body)
-        if matched:
-            if active is not None and str(active.get("status")) in _SMS_PENDING_STATUSES:
-                _set_sms_status(active, "replaced", timestamp)
-            activation = matched.group("activation")[:256]
-            raw_provider = str(matched.group("provider") or "hero").strip().lower()
-            provider = "hero_fallback" if raw_provider == "herofallback" else raw_provider
-            raw_price = str(matched.group("price") or matched.group("max_price") or "auto").lower()
-            price: Decimal | None = None
-            if raw_price != "auto":
-                try:
-                    parsed_price = Decimal(raw_price)
-                    if parsed_price.is_finite() and parsed_price >= 0:
-                        price = parsed_price
-                except InvalidOperation:
-                    price = None
-            raw_action = str(matched.group("action") or "fallback").lower()
-            action = {
-                "getnumber": "getNumber",
-                "getnumberv2": "getNumberV2",
-                "fallback": "HeroFallback",
-            }.get(raw_action, "other")
-            raw_country = str(matched.group("country") or "").strip()
-            try:
-                country_id = int(raw_country)
-            except ValueError:
-                country_id = 187 if raw_country.upper() in {"US", "USA"} else 0
-            status_label, detail = _SMS_STATUS["acquired"]
-            active = {
-                "id": hashlib.sha256(
-                    f"sms:{relative}\0{activation}".encode("utf-8", errors="replace")
-                ).hexdigest()[:20],
-                "account_id": log_account_id,
-                "provider": provider,
-                "acquired_at": timestamp,
-                "completed_at": "",
-                "country_id": country_id,
-                "phone_number": "",
-                "price": _decimal_text(price) if price is not None else None,
-                "action": action,
-                "attempt": None,
-                "max_attempts": None,
-                "status": "acquired",
-                "status_label": status_label,
-                "detail": detail,
-                "sms_sent": False,
-                "code_received": False,
-                "verified": False,
-                "_activation": activation,
-                "_phone": "",
-                "_price_decimal": price,
-            }
-            rows.append(active)
-            by_activation[activation] = active
-            continue
-
-        matched = _SMS_PHONE_ATTEMPT.match(body)
-        if matched:
-            activation = matched.group("activation")[:256]
-            record = by_activation.get(activation)
-            if record is None:
-                continue
-            phone = matched.group("phone")
-            record["attempt"] = int(matched.group("attempt"))
-            record["max_attempts"] = int(matched.group("maximum"))
-            record["phone_number"] = f"+{phone}"
-            record["_phone"] = phone
-            active = record
-            continue
-
-        matched = _SMS_SENT.match(body)
-        if matched:
-            activation = matched.group("activation")[:256]
-            record = by_activation.get(activation)
-            if record is None:
-                continue
-            record["sms_sent"] = True
-            if str(record.get("status")) in _SMS_PENDING_STATUSES:
-                _set_sms_status(record, "waiting_code")
-            active = record
-            continue
-
-        if "add-phone/send" in body.casefold() and "reason=" in body.casefold():
-            if active is not None and str(active.get("status")) in _SMS_PENDING_STATUSES:
-                _set_sms_status(active, _sms_rejection_status(body), timestamp)
-            continue
-
-        matched = _SMS_TIMEOUT.match(body)
-        if matched:
-            phone = matched.group("phone")
-            record = next(
-                (item for item in reversed(rows) if item.get("_phone") == phone),
-                active,
-            )
-            if record is not None and str(record.get("status")) in _SMS_PENDING_STATUSES:
-                _set_sms_status(record, "sms_timeout", timestamp)
-            continue
-
-        if _SMS_CODE_RECEIVED.search(body):
-            if active is not None and str(active.get("status")) in _SMS_PENDING_STATUSES:
-                active["code_received"] = True
-                _set_sms_status(active, "code_received")
-            continue
-
-        if _SMS_VALIDATE_FAILED.match(body):
-            if active is not None and str(active.get("status")) in _SMS_PENDING_STATUSES:
-                _set_sms_status(active, "code_rejected", timestamp)
-            continue
-
-        if _SMS_VERIFIED.match(body):
-            if active is not None and str(active.get("status")) in _SMS_PENDING_STATUSES:
-                _set_sms_status(active, "verified", timestamp)
-            continue
-
-        if body.casefold().startswith("[sms:hero] cancel failed"):
-            cancel_errors += 1
-
-    return rows, cancel_errors
-
-
 def _decode_log_bytes(payload: bytes) -> str:
     """Decode current UTF-8 logs while retaining compatibility with Windows CP936 logs."""
 
@@ -547,11 +316,11 @@ def _timeline_stage(body: str, category: str) -> str:
     lowered = str(body or "").casefold()
     if category == "system":
         return "系统"
-    if "[sms:hero]" in lowered or any(
+    if any(
         marker in lowered
-        for marker in ("手机验证", "手机号验证", "短信已发送", "add-phone", "phone-otp")
+        for marker in ("手机验证", "手机号验证", "phone_verification_required", "add-phone", "phone-otp")
     ):
-        return "接码"
+        return "手机验证"
     if "[outlook]" in lowered or "邮箱 otp" in lowered or "邮箱验证码" in lowered:
         return "邮箱验证"
     if any(marker in lowered for marker in ("sentinel", "turnstile", "captcha")):
@@ -571,38 +340,24 @@ def _timeline_summary(body: str) -> str:
 
     detail = re.sub(r"^\[[^\]\r\n]{1,80}\]\s*", "", str(body or "").strip())
     lowered = detail.casefold()
+    if "phone_verification_required" in lowered:
+        return "需要手机验证，已停止登录。请在官方页面完成验证后重试。"
     if "invalid_state" in lowered or "sign-in session is no longer valid" in lowered:
-        return "登录会话失效，需人工绑定手机"
+        return "登录会话失效，请重新登录"
     if "phone_number_in_use" in lowered or "phone number already in use" in lowered:
-        return "号码已被使用，准备换号"
+        return "号码已被使用"
     if "fraud_guard" in lowered or "suspicious behavior" in lowered:
-        return "号码被风控拒绝，准备换号"
-    if "rate_limit_exceeded" in lowered or "reason=send_limited" in lowered:
-        return "手机号验证请求过多"
+        return "验证请求被拒绝"
+    if "rate_limit_exceeded" in lowered:
+        return "登录请求过多"
     if "tls connect error" in lowered or "sslerror" in lowered:
         return "TLS 网络连接失败"
-    if "短信已发送" in detail:
-        return "短信已发送，正在等待验证码"
-    if "内未收到短信" in detail:
-        return "等待短信验证码超时，准备换号"
-    if "手机号验证通过" in detail:
-        return "手机号验证成功"
-    if "手机验证尝试" in detail:
-        matched = re.search(r"手机验证尝试\s*(\d+\s*/\s*\d+)", detail)
-        return f"正在验证手机号（第 {matched.group(1)} 次）" if matched else "正在验证手机号"
     if "[REDACTED]" in detail and "邮箱 otp 收到" in lowered:
         return "已收到邮箱验证码"
     if "邮箱 otp 验证通过" in lowered:
         return "邮箱验证码验证成功"
     if "等待邮箱 otp" in lowered or ("已提交邮箱" in detail and "otp" in lowered):
         return "等待邮箱验证码"
-    if "acquired country=" in lowered:
-        matched = re.search(r"country=(\d+).*?price=([^\s]+)", detail, re.IGNORECASE)
-        if matched:
-            return f"已获取号码（国家 {matched.group(1)}，价格 {matched.group(2)}）"
-        return "已获取 Hero SMS 号码"
-    if "trying country=" in lowered:
-        return "正在购买 Hero SMS 号码"
     if "成功：" in detail:
         return "OAuth 登录成功，凭证已保存"
     if "失败：" in detail:
@@ -627,14 +382,7 @@ def _timeline_is_important(*, body: str, stage: str, summary: str, severity: str
         "邮箱 otp 验证通过",
         "已收到邮箱验证码",
         "邮箱验证码验证成功",
-        "acquired country=",
-        "手机验证尝试",
-        "正在验证手机号",
-        "短信已发送",
-        "内未收到短信",
-        "手机号验证通过",
-        "手机号验证成功",
-        "phone_number_in_use",
+        "phone_verification_required",
         "fraud_guard",
         "rate_limit_exceeded",
         "换 token 成功",
@@ -774,17 +522,10 @@ class ArtifactStore:
             tuple[str, int, int], tuple[tuple[dict[str, Any], ...], bool]
         ] = OrderedDict()
         self._timeline_cache_lock = threading.RLock()
-        self._sms_statistics_cache_key: tuple[tuple[str, int, int], ...] | None = None
-        self._sms_statistics_cache_value: dict[str, Any] | None = None
-        self._sms_statistics_cache_lock = threading.RLock()
         self._credential_meta_cache: OrderedDict[
             tuple[str, int, int], dict[str, Any]
         ] = OrderedDict()
         self._credential_meta_cache_lock = threading.RLock()
-        self._phone_cache: OrderedDict[
-            str, tuple[tuple[tuple[str, int, int], ...], dict[str, str] | None]
-        ] = OrderedDict()
-        self._phone_cache_lock = threading.RLock()
         self._log_events_cache: OrderedDict[
             tuple[str, int, int], tuple[list[dict[str, Any]], dict[str, int]]
         ] = OrderedDict()
@@ -995,57 +736,6 @@ class ArtifactStore:
         for path in paths:
             path.unlink()
         return len(paths)
-
-    def phone_verification_for_account(self, account_id: str) -> dict[str, str] | None:
-        """Recover the newest successful phone verification from this account's OAuth logs."""
-
-        normalized = str(account_id or "").strip().lower()
-        if len(normalized) != 24 or any(char not in "0123456789abcdef" for char in normalized):
-            return None
-        candidates: list[tuple[float, int, int, Path]] = []
-        pattern = f"codex-{normalized}-*.log"
-        for path, _ in self._files(self.log_dir, pattern, recursive=True):
-            try:
-                st = path.stat()
-                candidates.append((st.st_mtime, st.st_mtime_ns, st.st_size, path))
-            except OSError:
-                continue
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        signature = tuple((str(path), mtime_ns, size) for _, mtime_ns, size, path in candidates)
-        with self._phone_cache_lock:
-            cached = self._phone_cache.get(normalized)
-            if cached is not None and cached[0] == signature:
-                self._phone_cache.move_to_end(normalized)
-                return dict(cached[1]) if cached[1] is not None else None
-        result: dict[str, str] | None = None
-        for _, _, size, path in candidates:
-            try:
-                if size > _MAX_VIEW_LOG_BYTES:
-                    continue
-                content = _read_log_text(path)
-            except OSError:
-                continue
-            phone = ""
-            verified_at = ""
-            for line in content.replace("\r\n", "\n").replace("\r", "\n").splitlines():
-                matched_log = _LOG_RECORD.match(line)
-                if not matched_log:
-                    continue
-                body = matched_log.group("body")
-                attempt = _SMS_PHONE_ATTEMPT.match(body)
-                if attempt:
-                    phone = f"+{attempt.group('phone')}"
-                if _SMS_VERIFIED.match(body) and phone:
-                    verified_at = _event_timestamp(matched_log.group("timestamp"))
-            if phone and verified_at:
-                result = {"phone_number": phone, "phone_verified_at": verified_at}
-                break
-        with self._phone_cache_lock:
-            self._phone_cache[normalized] = (signature, dict(result) if result is not None else None)
-            self._phone_cache.move_to_end(normalized)
-            while len(self._phone_cache) > 4096:
-                self._phone_cache.popitem(last=False)
-        return result
 
     def log_file(self, artifact_id: str) -> Path | None:
         value = self._resolve("log", artifact_id)
@@ -1403,320 +1093,6 @@ class ArtifactStore:
             "events_per_file": _TIMELINE_EVENTS_PER_FILE,
             "redacted": True,
         }
-
-    def sms_statistics(self) -> dict[str, Any]:
-        """Return Hero SMS statistics, recomputing only after a log changes."""
-
-        candidates: list[tuple[Path, str, int, int]] = []
-        cache_parts: list[tuple[str, int, int]] = []
-        for path, relative in self._files(self.log_dir, "*.log", recursive=True):
-            if not path.name.lower().startswith("codex-"):
-                continue
-            # Archived raw files remain downloadable but are outside the live
-            # statistics scan; this also prevents accidental double counting.
-            if any(part.casefold() == "archive" for part in relative.split("/")):
-                continue
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            candidates.append((path, relative, int(stat.st_mtime_ns), int(stat.st_size)))
-            cache_parts.append((str(path), int(stat.st_mtime_ns), int(stat.st_size)))
-        cache_key = tuple(sorted(cache_parts))
-
-        with self._sms_statistics_cache_lock:
-            if (
-                cache_key == self._sms_statistics_cache_key
-                and self._sms_statistics_cache_value is not None
-            ):
-                return deepcopy(self._sms_statistics_cache_value)
-            result = self._build_sms_statistics(candidates)
-            self._sms_statistics_cache_key = cache_key
-            self._sms_statistics_cache_value = deepcopy(result)
-            return result
-
-    def _build_sms_statistics(
-        self, candidates: Iterable[tuple[Path, str, int, int]]
-    ) -> dict[str, Any]:
-        """Build redacted Hero SMS statistics using per-file incremental parse cache."""
-
-        file_cache: dict[str, tuple[int, int, list[dict[str, Any]], int]] = getattr(
-            self, "_sms_log_file_cache", {}
-        )
-        seen_keys: set[str] = set()
-        records: list[dict[str, Any]] = []
-        cancel_errors = 0
-        logs_scanned = 0
-        logs_skipped = 0
-        for path, relative, mtime_ns, size in candidates:
-            key = str(path)
-            seen_keys.add(key)
-            if size > _MAX_VIEW_LOG_BYTES:
-                logs_skipped += 1
-                continue
-            cached = file_cache.get(key)
-            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
-                parsed, parsed_cancel_errors = cached[2], cached[3]
-            else:
-                try:
-                    content = _read_log_text(path)
-                except OSError:
-                    logs_skipped += 1
-                    continue
-                parsed, parsed_cancel_errors = _parse_sms_log(content, relative=relative)
-                file_cache[key] = (mtime_ns, size, parsed, parsed_cancel_errors)
-            records.extend(parsed)
-            cancel_errors += parsed_cancel_errors
-            logs_scanned += 1
-        for stale_key in [k for k in file_cache if k not in seen_keys]:
-            file_cache.pop(stale_key, None)
-        self._sms_log_file_cache = file_cache
-
-        acquired = len(records)
-        sms_sent = sum(1 for item in records if item["sms_sent"])
-        codes_received = sum(1 for item in records if item["code_received"])
-        verified = sum(1 for item in records if item["verified"])
-        failed = sum(1 for item in records if item["status"] in _SMS_FAILED_STATUSES)
-        pending = sum(1 for item in records if item["status"] in _SMS_PENDING_STATUSES)
-        priced = [item["_price_decimal"] for item in records if item["_price_decimal"] is not None]
-        quoted_total = sum(priced, Decimal("0"))
-        quoted_average = quoted_total / Decimal(len(priced)) if priced else Decimal("0")
-        today_prefix = datetime.now().strftime("%Y-%m-%d")
-        charged_records = [
-            item
-            for item in records
-            if (item["code_received"] or item["verified"]) and item["_price_decimal"] is not None
-        ]
-        actual_cost = sum((item["_price_decimal"] for item in charged_records), Decimal("0"))
-        today_verified_records = [
-            item
-            for item in records
-            if item["verified"] and str(item.get("acquired_at") or "").startswith(today_prefix)
-        ]
-        today_charged_priced = [
-            item["_price_decimal"]
-            for item in charged_records
-            if str(item.get("acquired_at") or "").startswith(today_prefix)
-        ]
-        today_cost = sum(today_charged_priced, Decimal("0"))
-        verified_priced = [
-            item["_price_decimal"]
-            for item in records
-            if item["verified"] and item["_price_decimal"] is not None
-        ]
-        cost_per_verified = (
-            actual_cost / Decimal(verified)
-            if verified > 0 and actual_cost > 0
-            else (
-                sum(verified_priced, Decimal("0")) / Decimal(len(verified_priced))
-                if verified_priced
-                else quoted_average
-            )
-        )
-        try:
-            usd_cny_rate = float(os.getenv("USD_CNY_RATE", "7.25") or "7.25")
-        except ValueError:
-            usd_cny_rate = 7.25
-
-        # Per-provider & per-day & per-account cost aggregation
-        prov_rows: dict[str, dict[str, Any]] = {}
-        day_rows: dict[str, dict[str, Any]] = {}
-        acct_costs: dict[str, dict[str, Any]] = {}
-        for record in records:
-            prov = str(record.get("provider") or "hero").strip().lower()
-            p_row = prov_rows.setdefault(
-                prov,
-                {
-                    "provider": prov,
-                    "numbers_acquired": 0,
-                    "codes_received": 0,
-                    "verified": 0,
-                    "_actual_cost": Decimal("0"),
-                },
-            )
-            p_row["numbers_acquired"] += 1
-            p_row["codes_received"] += int(bool(record["code_received"]))
-            p_row["verified"] += int(bool(record["verified"]))
-            is_charged = bool(record["code_received"] or record["verified"])
-            if is_charged and record["_price_decimal"] is not None:
-                p_row["_actual_cost"] += record["_price_decimal"]
-
-            day_key = str(record.get("acquired_at") or "")[:10]
-            if len(day_key) == 10:
-                d_row = day_rows.setdefault(
-                    day_key,
-                    {
-                        "date": day_key,
-                        "numbers_acquired": 0,
-                        "codes_received": 0,
-                        "verified": 0,
-                        "_actual_cost": Decimal("0"),
-                    },
-                )
-                d_row["numbers_acquired"] += 1
-                d_row["codes_received"] += int(bool(record["code_received"]))
-                d_row["verified"] += int(bool(record["verified"]))
-                if is_charged and record["_price_decimal"] is not None:
-                    d_row["_actual_cost"] += record["_price_decimal"]
-
-            aid = str(record.get("account_id") or "").strip().lower()
-            if aid:
-                a_row = acct_costs.setdefault(
-                    aid,
-                    {"attempts": 0, "verified": 0, "_cost": Decimal("0"), "provider": prov},
-                )
-                a_row["attempts"] += 1
-                a_row["verified"] += int(bool(record["verified"]))
-                if is_charged and record["_price_decimal"] is not None:
-                    a_row["_cost"] += record["_price_decimal"]
-                    a_row["provider"] = prov
-
-        providers_list: list[dict[str, Any]] = []
-        for p_row in prov_rows.values():
-            p_cost = p_row.pop("_actual_cost")
-            p_ver = int(p_row["verified"])
-            p_row["success_rate"] = _success_rate(p_ver, int(p_row["numbers_acquired"]))
-            p_row["actual_cost"] = _decimal_text(p_cost)
-            p_row["cost_per_verified"] = _decimal_text(p_cost / Decimal(p_ver)) if p_ver > 0 else "0"
-            providers_list.append(p_row)
-        providers_list.sort(key=lambda x: -int(x["numbers_acquired"]))
-
-        daily_list: list[dict[str, Any]] = []
-        for d_row in day_rows.values():
-            d_cost = d_row.pop("_actual_cost")
-            d_ver = int(d_row["verified"])
-            d_row["actual_cost"] = _decimal_text(d_cost)
-            d_row["cost_per_verified"] = _decimal_text(d_cost / Decimal(d_ver)) if d_ver > 0 else "0"
-            daily_list.append(d_row)
-        daily_list.sort(key=lambda x: x["date"], reverse=True)
-        daily_list = daily_list[:14]
-
-        self._last_account_costs = {
-            aid: {
-                "sms_attempts": int(v["attempts"]),
-                "sms_verified": int(v["verified"]),
-                "sms_cost_usd": float(v["_cost"]),
-                "sms_provider": str(v["provider"]),
-            }
-            for aid, v in acct_costs.items()
-        }
-
-        country_rows: dict[int, dict[str, Any]] = {}
-        for record in records:
-            country_id = int(record["country_id"])
-            country = country_rows.setdefault(
-                country_id,
-                {
-                    "country_id": country_id,
-                    "numbers_acquired": 0,
-                    "sms_sent": 0,
-                    "codes_received": 0,
-                    "verified": 0,
-                    "failed": 0,
-                    "pending": 0,
-                    "priced_numbers": 0,
-                    "_quoted_total": Decimal("0"),
-                },
-            )
-            country["numbers_acquired"] += 1
-            country["sms_sent"] += int(bool(record["sms_sent"]))
-            country["codes_received"] += int(bool(record["code_received"]))
-            country["verified"] += int(bool(record["verified"]))
-            country["failed"] += int(record["status"] in _SMS_FAILED_STATUSES)
-            country["pending"] += int(record["status"] in _SMS_PENDING_STATUSES)
-            if record["_price_decimal"] is not None:
-                country["priced_numbers"] += 1
-                country["_quoted_total"] += record["_price_decimal"]
-
-        countries: list[dict[str, Any]] = []
-        for country in country_rows.values():
-            country_priced = int(country["priced_numbers"])
-            country_total = country.pop("_quoted_total")
-            country_average = (
-                country_total / Decimal(country_priced) if country_priced else Decimal("0")
-            )
-            country["success_rate"] = _success_rate(
-                int(country["verified"]), int(country["numbers_acquired"])
-            )
-            country["quoted_total"] = _decimal_text(country_total)
-            country["quoted_average"] = _decimal_text(country_average)
-            countries.append(country)
-        countries.sort(
-            key=lambda item: (-int(item["numbers_acquired"]), int(item["country_id"]))
-        )
-
-        records.sort(key=lambda item: (str(item["acquired_at"]), str(item["id"])), reverse=True)
-        public_records = [
-            {
-                "id": item["id"],
-                "provider": item.get("provider", "hero"),
-                "acquired_at": item["acquired_at"],
-                "completed_at": item["completed_at"],
-                "country_id": item["country_id"],
-                "phone_number": item["phone_number"],
-                "price": item["price"],
-                "action": item["action"],
-                "attempt": item["attempt"],
-                "max_attempts": item["max_attempts"],
-                "status": item["status"],
-                "status_label": item["status_label"],
-                "detail": item["detail"],
-                "sms_sent": item["sms_sent"],
-                "code_received": item["code_received"],
-                "verified": item["verified"],
-            }
-            for item in records[:200]
-        ]
-
-        return {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "logs_scanned": logs_scanned,
-            "logs_skipped": logs_skipped,
-            "summary": {
-                "numbers_acquired": acquired,
-                "sms_sent": sms_sent,
-                "codes_received": codes_received,
-                "verified": verified,
-                "failed": failed,
-                "pending": pending,
-                "success_rate": _success_rate(verified, acquired),
-                "priced_numbers": len(priced),
-                "quoted_total": _decimal_text(quoted_total),
-                "quoted_average": _decimal_text(quoted_average),
-                "actual_cost": _decimal_text(actual_cost),
-                "today_cost": _decimal_text(today_cost),
-                "today_verified": len(today_verified_records),
-                "cost_per_verified": _decimal_text(cost_per_verified),
-                "usd_cny_rate": usd_cny_rate,
-                "cancel_errors": cancel_errors,
-            },
-            "providers": providers_list,
-            "daily": daily_list,
-            "countries": countries,
-            "records": public_records,
-            "records_total": acquired,
-            "records_truncated": acquired > len(public_records),
-            "success_rate_note": "成功率 = 验证成功号码数 / 取号数",
-            "price_note": "价格为 Hero SMS 取号时报价，不代表最终实际扣费",
-            "definitions": {
-                "success_rate": "验证成功号码数 / 取号数",
-                "failed": "已进入风控拒绝、号码已使用、限流、收码超时或验证码被拒等明确失败终态",
-                "pending": "尚未进入验证成功或明确失败终态",
-                "price": "实际扣费按已收到验证码的号码计算（未收码取消自动退费）",
-            },
-        }
-
-    def sms_cost_cache(self, ttl_seconds: float = 30.0) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-        """Return cached (summary, by_account_costs) for fast /api/status and /api/accounts rendering."""
-        now = time.monotonic()
-        cached = getattr(self, "_cost_cache_entry", None)
-        if cached is not None and (now - float(cached[0])) < ttl_seconds:
-            return cached[1], cached[2]
-        stats = self.sms_statistics()
-        summary = dict(stats.get("summary") or {})
-        by_acct = dict(getattr(self, "_last_account_costs", None) or {})
-        self._cost_cache_entry = (now, summary, by_acct)
-        return summary, by_acct
 
     def exportable_credential_files(self) -> list[tuple[Path, str]]:
         metadata_by_name = {item["name"]: item for item in self.list_credentials()}

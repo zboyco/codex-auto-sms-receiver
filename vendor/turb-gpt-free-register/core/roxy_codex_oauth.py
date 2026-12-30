@@ -11,7 +11,6 @@ from urllib.parse import urlparse
 from config import roxybrowser as _roxy_cfg
 from core.email_provider import wait_for_otp
 from core.humanize import delay as human_delay
-from core import sms_provider
 from core.openai_auth import AccountUnusableError, detect_account_unusable_response_body
 from core.roxybrowser_client import RoxyBrowserClient
 from core.roxy_registration import (
@@ -1113,6 +1112,8 @@ def _sleep_before_phone_retry(attempt: int, max_retries: int, *, prefix: str = "
 
 def _do_phone_verification_if_present(driver) -> None:
     """如果页面要求手机号验证，则用当前 sms_provider 自动完成。"""
+    from core import sms_provider
+
     provider = str(getattr(sms_provider._cfg, "SMS_PROVIDER", "") or "").strip().lower() if hasattr(sms_provider, "_cfg") else ""
     http = sms_provider._http()
     max_retries = int(getattr(sms_provider._cfg, "SMS_MAX_RETRIES", 10) or 10) if hasattr(sms_provider, "_cfg") else 10
@@ -1214,7 +1215,7 @@ def _do_phone_verification_if_present(driver) -> None:
             pass
 
 
-def _finish_consent_workspace(driver) -> str:
+def _finish_consent_workspace(driver, *, skip_phone_verification: bool = False) -> str:
     """点击 Codex consent/workspace 页面里的继续/允许按钮，直到 callback。"""
     end = time.time() + int(_roxy_cfg.ROXY_CODEX_CALLBACK_TIMEOUT)
     while time.time() < end:
@@ -1222,7 +1223,12 @@ def _finish_consent_workspace(driver) -> str:
         if callback:
             return callback
         current = str(driver.current_url or "")
-        if "/add-phone" in current.lower() or "/phone-verification" in current.lower():
+        phone_page = "/add-phone" in current.lower() or "/phone-verification" in current.lower()
+        if skip_phone_verification and (phone_page or _has_strict_add_phone_form(driver) or _is_phone_code_page(driver)):
+            from core.codex_oauth import PhoneVerificationRequired
+
+            raise PhoneVerificationRequired()
+        if phone_page:
             logger.info("[Codex][Browser] 授权阶段检测到手机号验证页 (%s)，转入接码流程", current[:120])
             _do_phone_verification_if_present(driver)
             continue
@@ -1294,6 +1300,7 @@ def _run_roxy_codex_oauth_once(
     existing_opened=None,
     reuse_existing_profile: bool = False,
     clear_existing_state: bool = True,
+    skip_phone_verification: bool = False,
 ) -> dict:
     """指纹浏览器 Codex OAuth 入口。
 
@@ -1354,10 +1361,9 @@ def _run_roxy_codex_oauth_once(
         else:
             _fill_email_and_otp(driver, email, otp_provider, auth_url)
         human_delay("api")
-        logger.info("[Codex][Browser] 检查是否需要手机号验证")
-        _do_phone_verification_if_present(driver)
-        logger.info("[Codex][Browser] 手机验证处理完成/无需处理，等待授权确认和 callback")
-        callback_url = _finish_consent_workspace(driver)
+        if not skip_phone_verification:
+            _do_phone_verification_if_present(driver)
+        callback_url = _finish_consent_workspace(driver, skip_phone_verification=skip_phone_verification)
         code = proto._extract_code(callback_url, state)
         logger.info("[Codex][Browser] 已捕获 callback code：%s...", code[:24])
 
@@ -1477,6 +1483,7 @@ def run_roxy_codex_oauth(
     existing_opened=None,
     reuse_existing_profile: bool = False,
     clear_existing_state: bool = True,
+    skip_phone_verification: bool = False,
 ) -> dict:
     """指纹浏览器 Codex OAuth 入口；CPA callback 409 timeout 时重新开启一轮授权。"""
     from core import codex_oauth as proto
@@ -1500,6 +1507,7 @@ def run_roxy_codex_oauth(
             existing_opened=existing_opened,
             reuse_existing_profile=reuse_existing_profile,
             clear_existing_state=clear_existing_state,
+            skip_phone_verification=skip_phone_verification,
         )
         last_result = result
         if result.get("ok"):

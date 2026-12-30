@@ -6,7 +6,6 @@ import logging
 import multiprocessing
 import os
 import queue
-import re
 import threading
 import time
 import uuid
@@ -19,7 +18,6 @@ from .artifact_store import _redact_log_text
 from .mailbox_store import MailboxStore
 from .notifier import alert_config_snapshot, send_webhook_alert
 from .settings import Settings
-from .sms_config import normalize_hero_countries
 from .upstream_location import resolve_upstream_root
 
 
@@ -36,9 +34,6 @@ def _parse_time(value: Any) -> float:
         return datetime.fromisoformat(str(value or "").replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError):
         return 0.0
-
-
-_PHONE_ATTEMPT = re.compile(r"手机验证尝试\s+\d+\s*/\s*\d+.*?号码=\+?(\d{7,15})")
 
 
 _DOTENV_CACHE_LOCK = threading.Lock()
@@ -124,6 +119,7 @@ class CodexJobManager:
         self._success_callback = callback
 
     def availability(self, *, reauth: bool = False) -> dict:
+        """首次登录和凭证刷新共用检查，保留 reauth 参数以兼容已有调用方。"""
         if not (self.upstream_root / "core" / "codex_oauth.py").is_file():
             return {"available": False, "reason": "未找到原项目 core/codex_oauth.py"}
         missing = [name for name in ("curl_cffi", "Crypto", "pyotp") if importlib.util.find_spec(name) is None]
@@ -135,30 +131,13 @@ class CodexJobManager:
             return {"available": False, "reason": f"不支持的 OAuth 驱动：{driver}"}
         if auth_source == "cpa" and not _project_env(self.settings.project_root, "CPA_MANAGEMENT_KEY").strip():
             return {"available": False, "reason": "CPA 模式缺少 CPA_MANAGEMENT_KEY"}
-        sms_provider = _project_env(self.settings.project_root, "SMS_PROVIDER", "hero").strip().lower()
-        if not reauth:
-            if sms_provider == "getatext":
-                if not _project_env(self.settings.project_root, "GETATEXT_API_KEY").strip():
-                    return {"available": False, "reason": "Getatext 缺少 GETATEXT_API_KEY"}
-            else:
-                if not _project_env(self.settings.project_root, "HERO_SMS_API_KEY").strip():
-                    return {"available": False, "reason": "Hero SMS 缺少 HERO_SMS_API_KEY"}
-                try:
-                    countries = normalize_hero_countries(
-                        _project_env(self.settings.project_root, "HERO_SMS_COUNTRIES")
-                    )
-                except ValueError:
-                    countries = []
-                if not countries:
-                    return {"available": False, "reason": "Hero SMS 至少需要选择 1 个国家"}
         return {"available": True, "reason": ""}
 
     def runtime_config(self) -> dict:
-        sms_provider = _project_env(self.settings.project_root, "SMS_PROVIDER", "hero").strip().lower() or "hero"
+        """返回控制台展示所需的登录驱动和任务限制。"""
         return {
             "driver": _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol"),
             "auth_source": _project_env(self.settings.project_root, "CODEX_AUTH_URL_SOURCE", "local") or "local",
-            "sms_provider": sms_provider if sms_provider in {"hero", "getatext"} else "hero",
             "outlook_fetch_mode": os.getenv("OUTLOOK_FETCH_MODE", "direct") or "direct",
             "pipeline_max_concurrency": self._max_concurrency(),
             "pipeline_max_retries": self._MAX_RETRY_LIMIT,
@@ -541,6 +520,7 @@ class CodexJobManager:
         if len(normalized) > self._MAX_BATCH_SIZE:
             raise ValueError(f"单批最多处理 {self._MAX_BATCH_SIZE} 个账号")
         reauth = bool(reauth)
+        # 继续使用旧的模式标识，保证重启前暂停的登录队列仍能追加任务。
         expected_mode = "credential_reauth" if reauth else "login_and_verify"
         availability = self.availability(reauth=True) if reauth else self.availability()
         if not availability["available"]:
@@ -581,7 +561,6 @@ class CodexJobManager:
                 "log_path": None,
                 "log_paths": [],
                 "credential_path": None,
-                "phone_verified": False,
                 "reauth": reauth,
             }
 
@@ -767,7 +746,6 @@ class CodexJobManager:
                 "mailbox": mailbox,
                 "log_path": str(log_path),
                 "reauth": bool(job.get("reauth")),
-                "force_sms_provider": str(job.get("force_sms_provider") or ""),
                 "force_driver": str(job.get("force_driver") or ""),
                 "assigned_proxy": str(job.get("assigned_proxy") or ""),
             }
@@ -781,7 +759,14 @@ class CodexJobManager:
 
     @staticmethod
     def _failure_info(message: str, status: str = "", http_status: Any = None) -> tuple[str, bool, int]:
+        """将上游失败归类为错误码、是否可重试与最短等待秒数。"""
         text = f"{status} {message}".casefold()
+        # 手机验证必须由账号持有人处理，不重试、切换驱动或切换代理。
+        if any(marker in text for marker in (
+            "phone_verification", "add_phone", "add-phone", "phone-verification",
+            "phone_otp", "phone-otp", "手机验证", "手机号验证", "短信验证码",
+        )):
+            return "phone_verification_required", False, 0
         if "任务执行超时" in text or "单次执行超过" in text:
             return "task_timeout", True, 15
         if "等待通用 api 验证码超时" in text:
@@ -821,10 +806,6 @@ class CodexJobManager:
             code = 0
         if code in {408, 425, 429, 500, 502, 503, 504}:
             return "transient_http", True, 180 if code == 429 else 0
-        if "no_balance" in text or "余额" in text:
-            return "sms_no_balance", False, 0
-        if "bad_key" in text or "api key" in text:
-            return "sms_bad_key", False, 0
         if "fraud_guard" in text or "suspicious behavior" in text:
             return "fraud_guard", False, 0
         if (
@@ -833,12 +814,9 @@ class CodexJobManager:
             or "sign-in session is no longer valid" in text
             or "登录会话已失效" in text
         ):
-            # 会话状态机作废，只能人工把该账号的手机验证做完再重跑。
             return "session_invalid", False, 0
         if "无 workspaces 字段" in text or "cookie 里无 workspaces" in text:
             return "missing_workspaces", False, 0
-        if "phone_number_in_use" in text or "phone number already in use" in text:
-            return "phone_number_in_use", False, 0
         if "邮箱" in text and any(value in text for value in ("凭证", "refresh", "未就绪")):
             return "mailbox_unavailable", False, 0
         if any(
@@ -850,50 +828,11 @@ class CodexJobManager:
                 "cloudflare",
                 "challenge",
                 "forbidden",
-                "no_numbers",
                 "未能获取",
-                "等待短信",
-                "手机 otp",
-                "短信验证码",
-                "接码超时",
             )
         ):
-            return "transient_challenge_or_sms", True, 15
+            return "transient_challenge", True, 15
         return "task_failed", False, 0
-
-    @staticmethod
-    def _phone_status_from_log(path: str | None) -> tuple[bool, str]:
-        if not path:
-            return False, ""
-        try:
-            text = Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return False, ""
-        phone_success = (
-            "手机号验证通过" in text
-            or (
-                (
-                    "手机 OTP 提交后状态：left_phone_flow" in text
-                    or "手机 OTP 提交后状态：callback" in text
-                )
-                and "已标记完成 activation_id=" in text
-            )
-        )
-        if phone_success:
-            matches = _PHONE_ATTEMPT.findall(text)
-            return True, (f"+{matches[-1]}" if matches else "")
-        if (
-            "服务端未要求手机号，跳过接码" in text
-            or "跳过接码尝试直接获取凭证" in text
-            or "未检测到手机号验证页，跳过手机步骤" in text
-        ):
-            return True, ""
-        return False, ""
-
-    @classmethod
-    def _phone_from_log(cls, path: str | None) -> str:
-        _, phone = cls._phone_status_from_log(path)
-        return phone
 
     def _has_multi_proxy_pool(self) -> bool:
         raw = _project_env(self.settings.project_root, "PROXY_POOL", "").strip()
@@ -950,15 +889,12 @@ class CodexJobManager:
                 self._proxy_router.record_success(assigned_proxy)
             if isinstance(pipeline, dict):
                 pipeline["consecutive_proxy_errors"] = 0
-            phone_verified, phone_number = self._phone_status_from_log(job.get("log_path"))
             reauth = bool(job.get("reauth"))
             job.update(
                 status="success",
                 stage="凭证已刷新" if reauth else "已完成",
                 message=message[:500],
                 credential_path=credential_path,
-                phone_verified=phone_verified,
-                phone_number=phone_number,
                 failure_code="",
                 retryable=False,
                 next_retry_at=None,
@@ -971,8 +907,6 @@ class CodexJobManager:
                 status="success",
                 message=message[:500],
                 credential_path=credential_path,
-                phone_verified=None if reauth else phone_verified,
-                phone_number=None if reauth else (phone_number or None),
             )
             if self._success_callback is not None:
                 try:
@@ -1003,48 +937,11 @@ class CodexJobManager:
             return
 
         failure_code, retryable, minimum_delay = self._failure_info(message, status, http_status)
-        has_hero_key = bool(_project_env(self.settings.project_root, "HERO_SMS_API_KEY", "").strip())
-        has_getatext_key = bool(_project_env(self.settings.project_root, "GETATEXT_API_KEY", "").strip())
-        sms_auto_failover = (
-            _project_env(self.settings.project_root, "SMS_AUTO_FAILOVER", "1").strip().lower()
-            in {"1", "true", "yes", "on"}
-        )
-        default_sms_provider = (
-            _project_env(self.settings.project_root, "SMS_PROVIDER", "hero").strip().lower() or "hero"
-        )
-        active_sms_provider = str(job.get("force_sms_provider") or "").strip().lower() or default_sms_provider
-        alt_sms_provider = ""
-        if (
-            sms_auto_failover
-            and failure_code in {"sms_no_numbers", "sms_no_balance"}
-            and not bool(job.get("reauth"))
-            and not str(job.get("force_sms_provider") or "").strip()
-        ):
-            if active_sms_provider == "hero" and has_getatext_key:
-                alt_sms_provider = "getatext"
-            elif active_sms_provider == "getatext" and has_hero_key:
-                alt_sms_provider = "hero"
+        if failure_code == "phone_verification_required":
+            message = "登录需要手机验证，已停止。请在官方页面完成验证后重新登录。"
 
         if isinstance(pipeline, dict):
-            if failure_code in {"sms_no_balance", "sms_bad_key"} and not alt_sms_provider:
-                if str(pipeline.get("status") or "") == "running":
-                    pipeline["status"] = "paused"
-                    pipeline["pause_requested"] = True
-                    pipeline["paused_at"] = _now()
-                    reason = (
-                        "接码平台余额不足，已自动熔断暂停流水线"
-                        if failure_code == "sms_no_balance"
-                        else "接码平台 API Key 无效，已自动熔断暂停流水线"
-                    )
-                    pipeline["circuit_breaker_reason"] = reason
-                    if alert_config_snapshot(self.settings.project_root).get("on_circuit_breaker"):
-                        send_webhook_alert(
-                            "Codex 接码机熔断告警",
-                            f"{reason}\n触发账号：{job.get('email') or '-'}\n原因：{message[:200]}",
-                            project_root=self.settings.project_root,
-                            dedupe_key=f"cb:{failure_code}",
-                        )
-            elif failure_code == "transient_network" and any(
+            if failure_code == "transient_network" and any(
                 k in message.casefold() for k in ("proxy", "curl: (56)", "curl: (7)", "bad gateway")
             ):
                 consec = int(pipeline.get("consecutive_proxy_errors") or 0) + 1
@@ -1057,7 +954,7 @@ class CodexJobManager:
                     pipeline["circuit_breaker_reason"] = reason
                     if alert_config_snapshot(self.settings.project_root).get("on_circuit_breaker"):
                         send_webhook_alert(
-                            "Codex 接码机代理熔断告警",
+                            "Codex 登录代理熔断告警",
                             f"{reason}\n最后错误：{message[:200]}",
                             project_root=self.settings.project_root,
                             dedupe_key="cb:proxy",
@@ -1071,7 +968,6 @@ class CodexJobManager:
                 "transient_network",
                 "transient_http",
                 "rate_limited",
-                "phone_rate_limited",
                 "fraud_guard",
                 "task_timeout",
             }
@@ -1096,51 +992,15 @@ class CodexJobManager:
             in {"1", "true", "yes", "on"}
             and cloak_available
         )
-        hero_409_fallback = (
-            not auto_cloak_on_409
-            and failure_code == "session_invalid"
-            and not str(job.get("force_sms_provider") or "").strip()
-            and not bool(job.get("reauth"))
-            and _project_env(self.settings.project_root, "SMS_FALLBACK_HERO_ON_409", "").strip().lower()
-            in {"1", "true", "yes", "on"}
-            and has_hero_key
-        )
         fast_retry_delay: int | None = None
-        if alt_sms_provider:
-            job["force_sms_provider"] = alt_sms_provider
-            retryable = True
-            minimum_delay = 5
-            fast_retry_delay = 5
-            if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
-                job["max_attempts"] = int(job.get("attempt") or 1) + 1
-            reason_tag = "余额不足" if failure_code == "sms_no_balance" else "无可用号码"
-            message = f"{active_sms_provider} {reason_tag}，已自动熔断切换 {alt_sms_provider} 重试：{message}"
-            if failure_code == "sms_no_balance" and alert_config_snapshot(self.settings.project_root).get("on_circuit_breaker"):
-                send_webhook_alert(
-                    "Codex 接码机平台自动切换",
-                    f"主平台 {active_sms_provider} 余额不足，已自动切换至备用平台 {alt_sms_provider} 继续运行。",
-                    project_root=self.settings.project_root,
-                    dedupe_key=f"failover:{active_sms_provider}:{alt_sms_provider}",
-                )
-        elif auto_cloak_on_409:
+        if auto_cloak_on_409:
             job["force_driver"] = "cloak"
-            if has_hero_key:
-                job["force_sms_provider"] = "hero"
             retryable = True
             minimum_delay = 5
             fast_retry_delay = 5
             if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
                 job["max_attempts"] = int(job.get("attempt") or 1) + 1
-            sms_label = " + HeroSMS" if has_hero_key else ""
-            message = f"协议遇 409，自动退化 CloakBrowser{sms_label} 重试：{message}"
-        elif hero_409_fallback:
-            job["force_sms_provider"] = "hero"
-            retryable = True
-            minimum_delay = 5
-            fast_retry_delay = 5
-            if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
-                job["max_attempts"] = int(job.get("attempt") or 1) + 1
-            message = f"Getatext 409，已切换 HeroSMS 重新登录重试：{message}"
+            message = f"协议遇 409，切换 CloakBrowser 重试：{message}"
         elif self._has_multi_proxy_pool():
             lower_msg = f"{status} {message}".casefold()
             if failure_code == "fraud_guard":
@@ -1157,11 +1017,6 @@ class CodexJobManager:
                     retryable = True
                     minimum_delay = 5
                     fast_retry_delay = 5
-                elif "phone_unknown_send" in lower_msg or "短信发送失败" in lower_msg:
-                    failure_code = "phone_unknown_send"
-                    retryable = True
-                    minimum_delay = 8
-                    fast_retry_delay = 8
         can_retry = (
             retryable
             and int(job.get("attempt") or 0) < int(job.get("max_attempts") or 1)
@@ -1195,7 +1050,7 @@ class CodexJobManager:
 
         job.update(
             status="failed",
-            stage="执行失败",
+            stage="需要手机验证" if failure_code == "phone_verification_required" else "执行失败",
             message=message[:500],
             failure_code=failure_code,
             retryable=retryable,
@@ -1378,7 +1233,7 @@ class CodexJobManager:
                         stop_cnt = sum(1 for j in jobs if j.get("status") == "stopped")
                         status_cn = "已停止" if pipeline["status"] == "stopped" else "已完成"
                         send_webhook_alert(
-                            f"Codex 接码批次{status_cn}",
+                            f"Codex 登录批次{status_cn}",
                             f"批次 {pipeline_id[:8]} {status_cn}：成功 {ok_cnt} · 失败 {fail_cnt} · 停止 {stop_cnt} / 共 {len(jobs)} 个账号",
                             project_root=self.settings.project_root,
                             dedupe_key=f"batch:{pipeline_id}",

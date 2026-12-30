@@ -13,7 +13,7 @@ def test_code_url_is_a_distinct_ready_account_source(tmp_path: Path):
         "owner@example.com----https://mail.example.test/inbox/token",
     )
 
-    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0}
+    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0, "invalid_lines": []}
     public = store.list_accounts()[0]
     assert public["source"] == "code_url"
     assert public["otp_ready"] is True

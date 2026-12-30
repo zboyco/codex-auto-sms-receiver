@@ -86,8 +86,7 @@ def test_pipeline_honors_concurrency_and_retries_only_transient_failures(tmp_pat
             time.sleep(0.04)
             Path(task["log_path"]).parent.mkdir(parents=True, exist_ok=True)
             Path(task["log_path"]).write_text(
-                "2026-07-29 01:00:00,000 [INFO] [Codex] 手机验证尝试 1/2，provider=hero, activation_id=x, 号码=+84123456789\n"
-                "2026-07-29 01:00:01,000 [INFO] [Codex] 手机号验证通过\n",
+                "2026-07-29 01:00:00,000 [INFO] [Codex] 开始授权\n",
                 encoding="utf-8",
             )
             if email == emails[0] and attempts[email] == 1:
@@ -133,7 +132,7 @@ def test_pipeline_honors_concurrency_and_retries_only_transient_failures(tmp_pat
     assert attempts[emails[0]] == 2
     jobs = {row["email"]: row for row in manager.list_jobs()}
     assert jobs[emails[0]]["attempt"] == 2
-    assert jobs[emails[0]]["phone_number"] == "+84123456789"
+    assert "phone_number" not in jobs[emails[0]]
     assert jobs[emails[0]]["has_credential"] is True
     state_text = (tmp_path / "data" / "pipeline-state.json").read_text(encoding="utf-8")
     assert "https://mail.test" not in state_text
@@ -506,7 +505,7 @@ def test_generic_mailbox_timeouts_and_proxy_errors_are_retryable(tmp_path: Path)
     ) == ("mailbox_otp_timeout", True, 15)
     assert manager._failure_info(
         "GenericApiMailError: 网络请求失败（ProxyError）"
-    ) == ("transient_network", True, 0)
+    ) == ("transient_network", True, 30)
     assert manager._failure_info(
         "任务执行超时：单次执行超过 600 秒，已终止本轮并释放执行槽位"
     ) == ("task_timeout", True, 15)

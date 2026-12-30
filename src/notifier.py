@@ -40,14 +40,6 @@ def _bool_env(project_root: Path | None, key: str, default: bool = True) -> bool
     return default
 
 
-def _float_env(project_root: Path | None, key: str, default: float) -> float:
-    raw = _read_env(project_root, key, str(default))
-    try:
-        return float(raw)
-    except ValueError:
-        return default
-
-
 def alert_config_snapshot(project_root: Path | None = None) -> dict[str, Any]:
     webhook_url = _read_env(project_root, "ALERT_WEBHOOK_URL", "")
     tg_chat_id = _read_env(project_root, "ALERT_TELEGRAM_CHAT_ID", "")
@@ -55,10 +47,8 @@ def alert_config_snapshot(project_root: Path | None = None) -> dict[str, Any]:
         "webhook_configured": bool(webhook_url),
         "webhook_url_masked": _mask_webhook(webhook_url),
         "telegram_chat_id": tg_chat_id,
-        "low_balance_usd": _float_env(project_root, "ALERT_LOW_BALANCE_USD", 2.0),
         "on_batch_complete": _bool_env(project_root, "ALERT_ON_BATCH_COMPLETE", True),
         "on_circuit_breaker": _bool_env(project_root, "ALERT_ON_CIRCUIT_BREAKER", True),
-        "sms_auto_failover": _bool_env(project_root, "SMS_AUTO_FAILOVER", True),
     }
 
 

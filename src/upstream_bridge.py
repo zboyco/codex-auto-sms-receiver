@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
 from typing import Callable
 
 from dotenv import dotenv_values
 
-from .getatext_sms import install_getatext_sms_patch
-from .hero_sms import install_hero_sms_patch
 from .settings import Settings
 from .totp_auth import current_totp
 from .upstream_location import resolve_upstream_root
@@ -35,7 +32,8 @@ def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int
     return max(minimum, min(maximum, value))
 
 
-def _load_runtime_environment(settings: Settings, *, force_sms_provider: str = "") -> None:
+def _load_runtime_environment(settings: Settings) -> None:
+    """在隔离的工作进程里加载本地登录设置。"""
     for key, value in SAFE_DEFAULTS.items():
         os.environ.setdefault(key, value)
     env_path = settings.project_root / ".env"
@@ -43,33 +41,13 @@ def _load_runtime_environment(settings: Settings, *, force_sms_provider: str = "
         for key, value in dotenv_values(env_path).items():
             if key and value is not None:
                 os.environ[str(key)] = str(value)
-    # Hero SMS remains the only supported SMS provider.  Keep the OAuth
-    # driver configurable: protocol requests are currently challenged by
-    # Cloudflare, while the local Roxy driver can complete the same flow in
-    # a real browser session.
     os.environ["CODEX_OAUTH_DRIVER"] = str(
         os.getenv("CODEX_OAUTH_DRIVER", "protocol") or "protocol"
     ).strip().lower()
-    override = str(force_sms_provider or os.getenv("CODEX_FORCE_SMS_PROVIDER", "") or "").strip().lower()
-    provider = override if override in {"hero", "getatext"} else str(os.getenv("SMS_PROVIDER", "hero") or "hero").strip().lower()
-    if provider == "getatext":
-        os.environ["SMS_PROVIDER"] = "getatext"
-        os.environ["SMS_SERVICE"] = str(
-            os.getenv("GETATEXT_SERVICE", "chatgpt") or "chatgpt"
-        ).strip().lower()
-    else:
-        os.environ["SMS_PROVIDER"] = "hero"
-        os.environ["SMS_SERVICE"] = "dr"
-        if override == "hero":
-            fb_country = str(os.getenv("SMS_FALLBACK_HERO_COUNTRY", "54") or "54").strip()
-            fb_max_price = str(os.getenv("SMS_FALLBACK_HERO_MAX_PRICE", "0.13") or "0.13").strip()
-            os.environ["HERO_SMS_COUNTRIES"] = fb_country
-            os.environ["HERO_SMS_COUNTRY"] = fb_country
-            os.environ["HERO_SMS_MAX_PRICE"] = fb_max_price
-    os.environ.pop("SMS_PROVIDER_ORDER", None)
 
 
-def _ensure_upstream_imports(settings: Settings, *, force_sms_provider: str = ""):
+def _ensure_upstream_imports(settings: Settings):
+    """加载内置 OAuth 运行时，将凭证归档目录指向本服务的数据目录。"""
     upstream_root = resolve_upstream_root(settings.project_root)
     if not (upstream_root / "core" / "codex_oauth.py").is_file():
         raise RuntimeError(f"未找到原项目 Codex OAuth 模块: {upstream_root}")
@@ -77,7 +55,7 @@ def _ensure_upstream_imports(settings: Settings, *, force_sms_provider: str = ""
     if root_text not in sys.path:
         sys.path.insert(0, root_text)
 
-    _load_runtime_environment(settings, force_sms_provider=force_sms_provider)
+    _load_runtime_environment(settings)
     import config as upstream_config
 
     upstream_config.reload_all()
@@ -110,38 +88,12 @@ def _ensure_upstream_imports(settings: Settings, *, force_sms_provider: str = ""
         upstream_config.CODEX_OAUTH_DRIVER = effective_driver
     if driver_override == "cloak":
         os.environ["CLOAK_HEADLESS"] = "True"
-        os.environ["SMS_MAX_RETRIES"] = "3"
         try:
             from config import cloakbrowser as _cloak_cfg_mod
 
             _cloak_cfg_mod.CLOAK_HEADLESS = True
         except Exception:
             pass
-        if hasattr(upstream_config, "SMS_MAX_RETRIES"):
-            upstream_config.SMS_MAX_RETRIES = 3
-    override = str(
-        force_sms_provider or os.getenv("CODEX_FORCE_SMS_PROVIDER", "") or ""
-    ).strip().lower()
-    if override == "hero":
-        existing_countries = str(os.getenv("HERO_SMS_COUNTRIES", "") or "").strip()
-        existing_max_price = str(os.getenv("HERO_SMS_MAX_PRICE", "") or "").strip()
-        fb_countries = existing_countries or str(os.getenv("SMS_FALLBACK_HERO_COUNTRY", "56,52") or "56,52").strip()
-        fb_primary = fb_countries.split(",")[0].strip() or "56"
-        fb_max_price = existing_max_price or str(os.getenv("SMS_FALLBACK_HERO_MAX_PRICE", "0.13") or "0.13").strip()
-        os.environ["SMS_PROVIDER"] = "hero"
-        os.environ["SMS_SERVICE"] = "dr"
-        os.environ["HERO_SMS_COUNTRIES"] = fb_countries
-        os.environ["HERO_SMS_COUNTRY"] = fb_primary
-        os.environ["HERO_SMS_MAX_PRICE"] = fb_max_price
-        for attr, val in (
-            ("SMS_PROVIDER", "hero"),
-            ("SMS_SERVICE", "dr"),
-            ("HERO_SMS_COUNTRIES", fb_countries),
-            ("HERO_SMS_COUNTRY", fb_primary),
-            ("HERO_SMS_MAX_PRICE", fb_max_price),
-        ):
-            if hasattr(upstream_config, attr):
-                setattr(upstream_config, attr, val)
     from core import codex_oauth
 
     # 原模块只用该根目录决定 Codex 凭证/回执的保存位置。
@@ -224,18 +176,14 @@ def run_codex_only(
     mailbox: dict,
     *,
     reauth: bool = False,
-    force_sms_provider: str = "",
 ) -> dict:
-    """Run only the upstream existing-account Codex OAuth entrypoint."""
+    """只登录已有账号。保留 reauth 参数以兼容调度器的刷新任务。"""
 
     email = str(mailbox.get("email") or "").strip()
     if not email:
         raise ValueError("邮箱为空")
     source = str(mailbox.get("source") or "").strip().lower()
-    if force_sms_provider:
-        codex_oauth = _ensure_upstream_imports(settings, force_sms_provider=force_sms_provider)
-    else:
-        codex_oauth = _ensure_upstream_imports(settings)
+    codex_oauth = _ensure_upstream_imports(settings)
 
     password = ""
     totp_provider = None
@@ -254,38 +202,19 @@ def run_codex_only(
     else:
         raise ValueError(f"暂不支持的邮箱来源: {source}")
 
-    sms_provider = getattr(codex_oauth, "sms_provider", None)
-    sms_patch = None
+    # 首次登录与凭证刷新使用同一授权流程，遇到手机验证要求即停止。
     try:
-        if not reauth:
-            if sms_provider is None:
-                raise RuntimeError("原项目未提供短信生命周期模块，无法启用接码平台")
-            active_provider = str(os.getenv("SMS_PROVIDER", "hero") or "hero").strip().lower()
-            if active_provider == "getatext":
-                sms_patch = install_getatext_sms_patch(sms_provider)
-                if sms_patch is None:
-                    raise RuntimeError("Getatext 适配器安装失败")
-            else:
-                sms_patch = install_hero_sms_patch(sms_provider)
-                if sms_patch is None:
-                    raise RuntimeError("Hero SMS 适配器安装失败，已阻止使用其他接码平台")
-        # 这是原项目的 Codex 补跑入口；不导入也不调用 main.run_registration。
         kwargs = {
             "otp_provider": otp_provider,
             "proxy": None,
             "force": True,
+            "skip_phone_verification": True,
         }
         if source == "password_totp":
             kwargs.update(password=password, totp_provider=totp_provider)
-        if reauth:
-            kwargs["skip_phone_verification"] = True
         result = codex_oauth.run_codex_oauth(email, **kwargs)
     finally:
-        try:
-            if sms_patch is not None:
-                sms_patch.restore()
-        finally:
-            cleanup()
+        cleanup()
 
     if not isinstance(result, dict):
         raise RuntimeError("原项目 Codex OAuth 未返回结构化结果")

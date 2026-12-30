@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from src.artifact_store import ArtifactStore
 from src.codex_service import CodexJobManager
+from src.login_config import LoginConfigStore
 from src.mailbox_store import MailboxStore
-from src.sms_config import SmsConfigStore
 from src.webapp import create_app
 
 
@@ -25,12 +23,12 @@ def _make_client(tmp_path: Path):
         port=5015,
     )
     store = MailboxStore(data_dir)
-    sms_store = SmsConfigStore(tmp_path / ".env")
+    login_store = LoginConfigStore(tmp_path / ".env")
     mgr = CodexJobManager(settings, store)
     app = create_app(
         settings,
         mailbox_store=store,
-        sms_config_store=sms_store,
+        login_config_store=login_store,
         codex_manager=mgr,
     )
     return app.test_client(), store, log_dir
@@ -74,61 +72,6 @@ def test_cooldown_retry_schedule_and_cancel(tmp_path: Path) -> None:
     assert cancel.status_code == 200
     ov2 = client.get("/api/overview").get_json()
     assert acct_id not in ov2["cooldown_retries"]
-
-
-def test_sms_statistics_incremental_cache_and_cost_metrics(tmp_path: Path, monkeypatch) -> None:
-    data_dir = tmp_path / "data"
-    log_dir = tmp_path / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    today = datetime.now().strftime("%Y-%m-%d")
-    log_file = log_dir / "codex-acct1-run1-a1.log"
-    log_file.write_text(
-        "\n".join(
-            [
-                f"{today} 10:00:01,000 [INFO] [SMS:Hero] acquired country=52 price=0.13 action=getNumber activation_id=1001",
-                f"{today} 10:00:02,000 [INFO] [Codex] 短信已发送，开始轮询验证码 activation_id=1001",
-                f"{today} 10:00:08,000 [INFO] [SMS] 第 2 轮手机 OTP 收到 [REDACTED]",
-                f"{today} 10:00:10,000 [INFO] [Codex] 手机号验证通过",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    store = ArtifactStore(data_dir, log_dir)
-    stats1 = store.sms_statistics()
-    assert stats1["summary"]["today_cost"] == "0.13"
-    assert stats1["summary"]["today_verified"] == 1
-    assert stats1["summary"]["cost_per_verified"] == "0.13"
-
-    # Add a second log file and verify first file is served from incremental cache
-    parse_calls: list[str] = []
-    import src.artifact_store as artifact_mod
-
-    orig_parse = artifact_mod._parse_sms_log
-
-    def tracking_parse(text: str, *, relative: str):
-        parse_calls.append(relative)
-        return orig_parse(text, relative=relative)
-
-    monkeypatch.setattr(artifact_mod, "_parse_sms_log", tracking_parse)
-
-    log_file2 = log_dir / "codex-acct2-run2-a1.log"
-    log_file2.write_text(
-        "\n".join(
-            [
-                f"{today} 10:05:01,000 [INFO] [SMS:Hero] acquired country=56 price=0.0975 action=getNumber activation_id=1002",
-                f"{today} 10:05:02,000 [INFO] [Codex] 短信已发送，开始轮询验证码 activation_id=1002",
-                f"{today} 10:05:08,000 [INFO] [SMS] 第 2 轮手机 OTP 收到 [REDACTED]",
-                f"{today} 10:05:10,000 [INFO] [Codex] 手机号验证通过",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    stats2 = store.sms_statistics()
-    assert parse_calls == ["codex-acct2-run2-a1.log"]
-    assert stats2["summary"]["today_verified"] == 2
-    assert stats2["summary"]["today_cost"] == "0.2275"
 
 
 def test_api_status_and_server_paginated_accounts(tmp_path: Path) -> None:
@@ -358,8 +301,8 @@ def test_free_cloak_409_fallback_without_license_and_fast_5s_delay(
     mgr._handle_result_locked(
         job,
         {
-            "error_type": "SmartSmsStop",
-            "error": "[smart_sms:session_invalid] 登录会话已失效",
+            "error_type": "RuntimeError",
+            "error": "session_invalid 登录会话已失效",
         },
         pipeline,
     )
@@ -397,35 +340,3 @@ def test_stale_mailboxes_json_cannot_rollback_sqlite_credential(tmp_path: Path):
     assert acc is not None
     assert acc["codex_status"] == "success"
     assert acc["credential_path"] == str(cred)
-
-
-def test_hero_country_timeout_auto_cooldown(tmp_path: Path, monkeypatch):
-    import time as _time
-    from src.hero_sms import HeroSmsAdapter, _ActivationRoute, _RuntimeSmsCoordinator
-
-    cd_file = tmp_path / "hero-cooldown.json"
-    monkeypatch.setenv("HERO_SMS_COOLDOWN_FILE", str(cd_file))
-    adapter = HeroSmsAdapter(api_key="k")
-    dummy_mod = SimpleNamespace(logger=None)
-    coord = _RuntimeSmsCoordinator(dummy_mod, adapter, {"wait_for_sms_code": lambda *a, **k: None})
-    coord.remember("act-1", _ActivationRoute(country="56"))
-    coord.remember("act-2", _ActivationRoute(country="56"))
-
-    assert coord.wait_for_sms_code("act-1") is None
-    assert not coord._is_country_cooling("56", _time.monotonic(), coord._load_shared_timeout_cooldowns())
-    assert coord.wait_for_sms_code("act-2") is None
-    assert coord._is_country_cooling("56", _time.monotonic(), coord._load_shared_timeout_cooldowns())
-    assert cd_file.is_file()
-
-    # Cross-process / fresh coordinator immediately sees country 56 in cooldown
-    coord2 = _RuntimeSmsCoordinator(dummy_mod, adapter, {"wait_for_sms_code": lambda *a, **k: "123456"})
-    assert coord2._is_country_cooling("56", _time.monotonic(), coord2._load_shared_timeout_cooldowns())
-
-    # Receiving a valid code clears the cooldown
-    coord2.remember("act-3", _ActivationRoute(country="56"))
-    assert coord2.wait_for_sms_code("act-3") == "123456"
-    assert not coord2._is_country_cooling("56", _time.monotonic(), coord2._load_shared_timeout_cooldowns())
-
-
-
-

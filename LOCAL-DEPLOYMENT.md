@@ -1,6 +1,6 @@
 # 本机统一管理部署说明
 
-这份说明只描述本机集成层。两个上游项目仍保持独立：接码项目位于仓库根目录，格式转换器的固定快照位于 `vendor/GPTSession2CPAandSub2API/`。
+这份说明只描述本机集成层。两个上游项目仍保持独立：登录服务位于仓库根目录，格式转换器的固定快照位于 `vendor/GPTSession2CPAandSub2API/`。
 
 ## 一次性准备
 
@@ -12,7 +12,7 @@ py -3.12 -m venv .venv
 Copy-Item .env.example .env
 ```
 
-然后编辑 `.env`，至少配置 HeroSMS API Key。也可以启动后在接码工作台内完成 HeroSMS 国家、最高价格和重试参数配置。
+默认使用本地 OAuth 授权。可以直接启动，按需在「登录设置」中修改驱动、网络代理和邮箱验证码等待时间。
 
 ## 启动和关闭开关
 
@@ -26,24 +26,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ops\local\Start-Local.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ops\local\Stop-Local.ps1
 ```
 
-## 智能接码熔断
+## 登录与凭证
 
-通过 `启动.cmd` 或 `ops/local/Start-Local.ps1` 启动时，统一管理器会启用本地智能接码覆盖层：OpenAI 返回风控拒绝或手机号接口限流时立即停止当前账号；号码已使用、短信收码超时和验证码被拒最多换号一次；HeroSMS 无号码、余额不足或 API Key 错误时立即停止。现有“最大换号次数”仍是绝对总上限，智能规则可以更早停止，但不能被调大参数绕过。
-
-直接运行 `python app.py` 不启用该覆盖层。覆盖层只位于受保护的 `manager/` 集成层，不修改 `src/` 或 `vendor/` 上游文件，也不会自动调整国家、最低价、最高价或指定价格档。
-
-上游更新后会运行 Python 测试验证 `core.codex_oauth` 兼容性。如果上游接口变化导致智能覆盖无法安全安装，更新测试必须失败，现有更新脚本会恢复旧文件、依赖和服务。
+两个入口使用相同的已有账号登录流程。控制台支持邮箱验证码或密码与 TOTP。登录成功后凭证保存在 `data/codex_accounts/`，可在「成功凭证」下载。若服务端要求手机验证，该账号的任务会停止，请在官方页面完成验证后重新登录。
 
 ## 本机入口
 
 - 统一管理：<http://127.0.0.1:5015/manager>
-- 接码与 OAuth：<http://127.0.0.1:5015/>
+- 登录与凭证：<http://127.0.0.1:5015/>
 - Session / Token 转换：<http://127.0.0.1:5015/tools/session-converter/>
 - 健康检查：<http://127.0.0.1:5015/health>
 
-转换器默认只在浏览器内处理内容。只有点击“保存到本地凭证库”并确认后，标准 Codex 凭证才会写入 `data/codex_accounts/`。缺少邮箱的凭证只归档，不会自动创建接码账号或任务。
+转换器默认只在浏览器内处理内容。只有点击“保存到本地凭证库”并确认后，标准 Codex 凭证才会写入 `data/codex_accounts/`。缺少邮箱的凭证只归档，不会自动创建账号或任务。
 
 ## 更新两个上游项目
+
+当前版本对登录服务及内置 OAuth 运行时有本地修改。更新前请检查差异并保留本地改动，直接覆盖上游文件可能恢复旧版短信功能。
 
 - 双击 `检查更新.cmd`：只读取 GitHub 最新提交并显示差异，不修改文件、不停服务。
 - 双击 `更新两个项目.cmd`：先预览；只有明确确认后才下载固定 SHA、校验全部 Git blob、备份、停服、应用、测试并重启。
@@ -65,4 +63,4 @@ node vendor\GPTSession2CPAandSub2API\tests\convert-session.test.js
 node tests\manager-bridge.test.js
 ```
 
-控制台没有登录密码，只允许监听 `127.0.0.1`。不要通过反向代理、端口转发或其他方式暴露到局域网或公网；`.env`、`data/` 和 `logs/` 都只应保留在本机。
+默认未配置 `WEBUI_AUTH_CODE`，只允许监听本机回环地址。不要通过反向代理、端口转发或其他方式暴露到局域网或公网；`.env`、`data/` 和 `logs/` 都只应保留在本机。

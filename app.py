@@ -64,7 +64,7 @@ def _start_log_retention_loop(log_dir) -> None:
 def main() -> None:
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
-        description="Codex Auto SMS Receiver — 基于 HeroSMS 的 Codex 自动接码与 OAuth 登录工具"
+        description="Codex OAuth 登录与凭证管理"
     )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)

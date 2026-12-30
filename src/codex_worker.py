@@ -49,14 +49,7 @@ _STAGE_MARKERS: tuple[tuple[str, str], ...] = (
     ("密码已提交", "密码已提交"),
     ("flow=mfa_verify", "2FA 验证中"),
     ("已填写 totp 验证码", "已提交 2FA"),
-    ("邮箱 otp 收到", "已收邮箱验证码"),
-    ("acquired country=", "已获取手机号"),
-    ("已进入手机验证码页", "等待短信验证码"),
-    ("短信已发送", "等待短信验证码"),
-    ("手机 otp 收到", "校验短信验证码"),
-    ("收到验证码", "校验短信验证码"),
-    ("手机号验证通过", "手机号验证通过"),
-    ("手机 otp 提交后状态：callback", "手机号验证通过"),
+    ("邮箱 otp 已收到", "已收邮箱验证码"),
     ("已捕获 callback code", "获取 OAuth 凭证"),
     ("换 token 成功", "获取 OAuth 凭证"),
 )
@@ -138,24 +131,18 @@ def worker_main(settings, task_queue, result_queue) -> None:
                 }
             )
             reauth = bool(task.get("reauth"))
-            force_sms_provider = str(task.get("force_sms_provider") or "").strip().lower()
             force_driver = str(task.get("force_driver") or "").strip().lower()
             assigned_proxy = str(task.get("assigned_proxy") or "").strip()
             proxy_tag = f":{assigned_proxy.rsplit(':', 1)[-1]}" if ":" in assigned_proxy else "-"
             logging.getLogger(__name__).info(
-                "Pipeline worker start: source=%s attempt=%s reauth=%s driver_override=%s sms_override=%s proxy_route=%s",
+                "Pipeline worker start: source=%s attempt=%s reauth=%s driver_override=%s proxy_route=%s",
                 mailbox.get("source"),
                 attempt,
                 reauth,
                 force_driver or "-",
-                force_sms_provider or "-",
                 proxy_tag,
             )
             env_snapshot = os.environ.copy()
-            if force_sms_provider:
-                os.environ["CODEX_FORCE_SMS_PROVIDER"] = force_sms_provider
-            else:
-                os.environ.pop("CODEX_FORCE_SMS_PROVIDER", None)
             if force_driver:
                 os.environ["CODEX_FORCE_DRIVER"] = force_driver
             else:
@@ -196,8 +183,8 @@ def worker_main(settings, task_queue, result_queue) -> None:
             root_logger.removeHandler(stage_handler)
             root_logger.removeHandler(handler)
             handler.close()
-            if str(task.get("force_driver") or "").strip().lower() in {"cloak", "cloakbrowser"}:
-                return
+        if str(task.get("force_driver") or "").strip().lower() in {"cloak", "cloakbrowser"}:
+            return
 
 
 __all__ = ["WorkerSettings", "worker_main"]

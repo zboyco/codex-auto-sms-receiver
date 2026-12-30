@@ -343,8 +343,8 @@ def test_log_timeline_aggregates_recent_events_and_excludes_archive(tmp_path: Pa
     warning = next(event for event in result["events"] if event["severity_text"] == "WARN")
     assert warning["account_id"] == account_id
     assert warning["account_email"] == "owner@example.com"
-    assert warning["stage"] == "接码"
-    assert warning["summary"] == "号码已被使用，准备换号"
+    assert warning["stage"] == "手机验证"
+    assert warning["summary"] == "号码已被使用"
     assert "hero-secret" not in json.dumps(warning, ensure_ascii=False)
     assert "[REDACTED]" in warning["detail"]
 
@@ -388,8 +388,8 @@ def test_log_timeline_treats_warning_task_failure_as_problem(tmp_path: Path):
     assert any(event["summary"].startswith("任务失败：") for event in result["events"])
     assert {event["summary"] for event in result["events"]} >= {
         "TLS 网络连接失败",
-        "号码被风控拒绝，准备换号",
-        "号码已被使用，准备换号",
+        "验证请求被拒绝",
+        "号码已被使用",
     }
 
 
@@ -442,41 +442,6 @@ def test_log_timeline_rejects_invalid_filters(tmp_path: Path):
             store.read_log_timeline(**kwargs)
 
 
-def test_sms_statistics_reuses_cache_until_source_log_changes(tmp_path: Path, monkeypatch):
-    import src.artifact_store as artifact_module
-
-    data_dir = tmp_path / "data"
-    log_dir = tmp_path / "logs"
-    log_dir.mkdir()
-    log = log_dir / "codex-0123456789abcdef01234567-run.log"
-    log.write_text(
-        "2026-07-29 01:00:00,000 [INFO] [SMS:Hero] acquired country=33 price=0.1 "
-        "action=getNumber activation_id=x\n",
-        encoding="utf-8",
-    )
-    store = ArtifactStore(data_dir, log_dir)
-    calls = 0
-    original = artifact_module._read_log_text
-
-    def counted(path):
-        nonlocal calls
-        calls += 1
-        return original(path)
-
-    monkeypatch.setattr(artifact_module, "_read_log_text", counted)
-
-    first = store.sms_statistics()
-    second = store.sms_statistics()
-    assert first == second
-    assert calls == 1
-
-    with log.open("a", encoding="utf-8") as handle:
-        handle.write("2026-07-29 01:00:01,000 [INFO] [Codex] 手机号验证通过\n")
-    changed = store.sms_statistics()
-    assert calls == 2
-    assert changed["summary"]["verified"] == 1
-
-
 def test_log_timeline_caps_cached_events_per_file(tmp_path: Path):
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
@@ -493,146 +458,3 @@ def test_log_timeline_caps_cached_events_per_file(tmp_path: Path):
     assert result["events_per_file"] == 300
     assert result["total_events"] == 300
     assert all(event["summary"] != "event-0" for event in result["events"])
-
-
-def test_sms_statistics_tracks_country_price_outcomes_and_keeps_auth_secrets_private(tmp_path: Path):
-    log_dir = tmp_path / "logs"
-    log_dir.mkdir()
-    activation_ids = [
-        "act-fraud-secret",
-        "act-used-secret",
-        "act-limited-secret",
-        "act-timeout-secret",
-        "act-code-secret",
-        "act-success-secret",
-    ]
-    phones = [
-        "84111111111",
-        "84222222222",
-        "523333333333",
-        "56444444444",
-        "525555555555",
-        "526666666666",
-    ]
-    otp_values = ["731942", "846205"]
-    (log_dir / "codex-run.log").write_text(
-        "2026-07-29 00:00:00,000 [INFO] [SMS:Hero] acquired country=10 price=0.275 action=getNumber activation_id=act-fraud-secret\n"
-        "2026-07-29 00:00:01,000 [INFO] [Codex] 手机验证尝试 1/10，provider=hero, activation_id=act-fraud-secret, 号码=+84111111111\n"
-        "2026-07-29 00:00:02,000 [WARNING] [Codex] add-phone/send 未成功 reason=send_rejected, status=400: suspicious behavior invalid_request_error fraud_guard，换号重试\n"
-        "2026-07-29 00:00:03,000 [INFO] [SMS:Hero] acquired country=10 price=0.275 action=getNumber activation_id=act-used-secret\n"
-        "2026-07-29 00:00:04,000 [INFO] [Codex] 手机验证尝试 2/10，provider=hero, activation_id=act-used-secret, 号码=+84222222222\n"
-        "2026-07-29 00:00:05,000 [WARNING] [Codex] add-phone/send 未成功 reason=send_rejected, status=400: Phone number already in use. invalid_request_error phone_number_in_use，换号重试\n"
-        "2026-07-29 00:00:06,000 [INFO] [SMS:Hero] acquired country=54 price=0.11 action=getNumberV2 activation_id=act-limited-secret\n"
-        "2026-07-29 00:00:07,000 [INFO] [Codex] 手机验证尝试 3/10，provider=hero, activation_id=act-limited-secret, 号码=+523333333333\n"
-        "2026-07-29 00:00:08,000 [WARNING] [Codex] add-phone/send 未成功 reason=send_limited, status=400: invalid_request_error rate_limit_exceeded，换号重试\n"
-        "2026-07-29 00:00:09,000 [INFO] [SMS:Hero] acquired country=151 price=auto action=getNumber activation_id=act-timeout-secret\n"
-        "2026-07-29 00:00:10,000 [INFO] [Codex] 手机验证尝试 4/10，provider=hero, activation_id=act-timeout-secret, 号码=+56444444444\n"
-        "2026-07-29 00:00:11,000 [INFO] [Codex] 短信已发送，开始轮询验证码 activation_id=act-timeout-secret, wait=30s, interval=5s\n"
-        "2026-07-29 00:00:41,000 [WARNING] [Codex] 号码 +56444444444 在 30s 内未收到短信，取消换号\n"
-        "2026-07-29 00:00:42,000 [INFO] [SMS:Hero] acquired country=54 price=0.11 action=getNumber activation_id=act-code-secret\n"
-        "2026-07-29 00:00:43,000 [INFO] [Codex] 手机验证尝试 5/10，provider=hero, activation_id=act-code-secret, 号码=+525555555555\n"
-        "2026-07-29 00:00:44,000 [INFO] [Codex] 短信已发送，开始轮询验证码 activation_id=act-code-secret, wait=30s, interval=5s\n"
-        "2026-07-29 00:00:45,000 [INFO] [SMS] 第 1 轮收到验证码：731942\n"
-        "2026-07-29 00:00:46,000 [WARNING] [Codex] phone-otp/validate 失败 reason=invalid, status=400: secret raw response\n"
-        "2026-07-29 00:00:47,000 [INFO] [SMS:Hero] acquired country=54 price=0.11 action=getNumber activation_id=act-success-secret\n"
-        "2026-07-29 00:00:48,000 [INFO] [Codex] 手机验证尝试 6/10，provider=hero, activation_id=act-success-secret, 号码=+526666666666\n"
-        "2026-07-29 00:00:49,000 [INFO] [Codex] 短信已发送，开始轮询验证码 activation_id=act-success-secret, wait=30s, interval=5s\n"
-        "2026-07-29 00:00:50,000 [INFO] [SMS] 第 2 轮收到验证码：846205\n"
-        "2026-07-29 00:00:51,000 [INFO] [Codex] 手机号验证通过\n"
-        "2026-07-29 00:00:52,000 [INFO] [Codex] 成功：private-owner@example.com\n",
-        encoding="utf-8",
-    )
-    (log_dir / "server.stderr.log").write_text(
-        "2026-07-29 00:01:00,000 [INFO] [SMS:Hero] acquired country=99 price=9.99 action=getNumber activation_id=server-secret\n",
-        encoding="utf-8",
-    )
-
-    result = ArtifactStore(tmp_path / "data", log_dir).sms_statistics()
-    serialized = json.dumps(result, ensure_ascii=False)
-
-    assert result["summary"] == {
-        "numbers_acquired": 6,
-        "sms_sent": 3,
-        "codes_received": 2,
-        "verified": 1,
-        "failed": 5,
-        "pending": 0,
-        "success_rate": 16.7,
-        "priced_numbers": 5,
-        "quoted_total": "0.88",
-        "quoted_average": "0.176",
-        "cancel_errors": 0,
-    }
-    assert result["logs_scanned"] == 1
-    assert result["records_total"] == 6
-    assert result["records_truncated"] is False
-    assert "验证成功号码数 / 取号数" in result["success_rate_note"]
-    assert "不代表最终实际扣费" in result["price_note"]
-    countries = {row["country_id"]: row for row in result["countries"]}
-    assert countries[10]["failed"] == 2
-    assert countries[10]["quoted_average"] == "0.275"
-    assert countries[54]["numbers_acquired"] == 3
-    assert countries[54]["verified"] == 1
-    assert countries[54]["success_rate"] == 33.3
-    assert countries[151]["priced_numbers"] == 0
-    assert countries[151]["quoted_total"] == "0"
-
-    by_status = {row["status"]: row for row in result["records"]}
-    assert set(by_status) == {
-        "fraud_guard",
-        "number_in_use",
-        "rate_limited",
-        "sms_timeout",
-        "code_rejected",
-        "verified",
-    }
-    assert by_status["verified"]["phone_number"] == "+526666666666"
-    assert by_status["verified"]["action"] == "getNumber"
-    assert by_status["verified"]["code_received"] is True
-    assert by_status["rate_limited"]["action"] == "getNumberV2"
-    assert by_status["sms_timeout"]["price"] is None
-    assert all(len(row["id"]) == 20 for row in result["records"])
-
-    for phone in phones:
-        assert f"+{phone}" in serialized
-    for secret in (*activation_ids, *otp_values, "private-owner@example.com", "secret raw response"):
-        assert secret not in serialized
-    assert "server-secret" not in serialized
-
-
-def test_sms_statistics_distinguishes_pending_from_terminal_failure(tmp_path: Path):
-    log_dir = tmp_path / "logs"
-    log_dir.mkdir()
-    (log_dir / "codex-pending.log").write_text(
-        "2026-07-29 01:00:00,000 [INFO] [SMS:Hero] acquired country=10 price=0.1 action=getNumber activation_id=first\n"
-        "2026-07-29 01:00:01,000 [INFO] [Codex] 手机验证尝试 1/2，provider=hero, activation_id=first, 号码=+84123450001\n"
-        "2026-07-29 01:00:02,000 [INFO] [SMS:Hero] acquired country=54 price=0.2 action=getNumber activation_id=second\n"
-        "2026-07-29 01:00:03,000 [INFO] [Codex] 手机验证尝试 2/2，provider=hero, activation_id=second, 号码=+52123450002\n"
-        "2026-07-29 01:00:04,000 [INFO] [Codex] 短信已发送，开始轮询验证码 activation_id=second, wait=30s, interval=5s\n",
-        encoding="utf-8",
-    )
-
-    result = ArtifactStore(tmp_path / "data", log_dir).sms_statistics()
-
-    assert result["summary"]["failed"] == 1
-    assert result["summary"]["pending"] == 1
-    assert {row["status"] for row in result["records"]} == {"replaced", "waiting_code"}
-    assert "尚未进入" in result["definitions"]["pending"]
-
-
-def test_phone_verification_can_be_recovered_for_existing_account(tmp_path: Path):
-    log_dir = tmp_path / "logs"
-    log_dir.mkdir()
-    account_id = hashlib.sha256("owner@example.com".encode("utf-8")).hexdigest()[:24]
-    (log_dir / f"codex-{account_id}-old-a1.log").write_text(
-        "2026-07-29 01:00:00,000 [INFO] [Codex] 手机验证尝试 1/2，provider=hero, activation_id=secret, 号码=+84123456789\n"
-        "2026-07-29 01:00:01,000 [INFO] [Codex] 手机号验证通过\n",
-        encoding="utf-8",
-    )
-
-    result = ArtifactStore(tmp_path / "data", log_dir).phone_verification_for_account(account_id)
-
-    assert result is not None
-    assert result["phone_number"] == "+84123456789"
-    assert "2026-07-29T01:00:01" in result["phone_verified_at"]
-    assert ArtifactStore(tmp_path / "data", log_dir).phone_verification_for_account("../bad") is None

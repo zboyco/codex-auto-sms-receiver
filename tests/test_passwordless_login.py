@@ -135,6 +135,7 @@ def test_no_password_login_switches_to_email_otp_before_polling(monkeypatch, tmp
         "owner@example.test",
         otp_provider=otp_provider,
         force=True,
+        skip_phone_verification=True,
     )
 
     assert result["ok"] is True
@@ -146,7 +147,7 @@ def test_no_password_login_switches_to_email_otp_before_polling(monkeypatch, tmp
         "poll_code_url",
     ]
     assert "validate_otp:123456" in events
-    assert events.count("phone") == 1
+    assert "phone" not in events
 
     refreshed = codex_oauth.run_codex_oauth(
         "owner@example.test",
@@ -156,7 +157,7 @@ def test_no_password_login_switches_to_email_otp_before_polling(monkeypatch, tmp
     )
 
     assert refreshed["ok"] is True
-    assert events.count("phone") == 1
+    assert "phone" not in events
 
 
 def test_rejected_email_otp_retriggers_send_and_submits_new_code(monkeypatch, tmp_path):
@@ -197,7 +198,7 @@ def test_rejected_email_otp_retriggers_send_and_submits_new_code(monkeypatch, tm
             raise codex_oauth.InvalidEmailOtpError("wrong_email_otp_code")
 
     monkeypatch.setattr(codex_oauth, "_submit_email_otp", submit_email_otp)
-    monkeypatch.setattr(codex_oauth, "_do_phone_verification", lambda session: None)
+    monkeypatch.setattr(codex_oauth, "_do_phone_verification", lambda session: pytest.fail("不应进入手机验证"))
     monkeypatch.setattr(
         codex_oauth,
         "_select_workspace_and_get_callback",
@@ -224,6 +225,7 @@ def test_rejected_email_otp_retriggers_send_and_submits_new_code(monkeypatch, tm
         "owner@example.test",
         otp_provider=otp_provider,
         force=True,
+        skip_phone_verification=True,
     )
 
     assert result["ok"] is True

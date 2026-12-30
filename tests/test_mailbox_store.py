@@ -25,7 +25,7 @@ def test_import_outlook_masks_secrets(workspace_path: Path):
         "outlook",
         "owner@example.com----mail-pass----client-id----refresh-secret",
     )
-    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0}
+    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0, "invalid_lines": []}
     public = store.list_accounts()[0]
     assert public["email"] == "owner@example.com"
     assert public["otp_ready"] is True
@@ -35,7 +35,9 @@ def test_import_outlook_masks_secrets(workspace_path: Path):
     assert secret["refresh_token"] == "refresh-secret"
 
 
-def test_accounts_expose_import_time_and_sort_newest_import_first(workspace_path: Path):
+def test_accounts_expose_import_time_and_sort_newest_import_first(workspace_path: Path, monkeypatch):
+    # JSON 测试数据必须比 SQLite 中的导入记录更新，否则会触发防回滚保护。
+    monkeypatch.setattr("src.mailbox_store._now", lambda: "2026-08-01T00:00:00+00:00")
     store = MailboxStore(workspace_path)
     store.import_text(
         "code_url",
@@ -82,7 +84,7 @@ def test_import_generic_api_key_builds_icloud_endpoint_without_public_leak(
         f"owner+alias@example.com----{api_key}",
     )
 
-    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0}
+    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0, "invalid_lines": []}
     public = store.list_accounts()[0]
     assert public["otp_ready"] is True
     assert "code_url" not in public
@@ -134,7 +136,7 @@ def test_import_password_totp_normalizes_and_masks_secrets(workspace_path: Path)
         "owner@example.com|chatgpt-pass|jbsw y3dp-ehpk3pxp jbswy3dpehpk3pxp",
     )
 
-    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0}
+    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0, "invalid_lines": []}
     public = store.list_accounts()[0]
     assert public["source"] == "password_totp"
     assert public["otp_ready"] is True
@@ -152,7 +154,7 @@ def test_import_password_totp_allows_pipe_characters_in_password(workspace_path:
         "owner@icloud.example|fictional|chatgpt|password|JBSWY3DPEHPK3PXP",
     )
 
-    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0}
+    assert result == {"parsed": 1, "inserted": 1, "updated": 0, "invalid": 0, "invalid_lines": []}
     secret = store.get_secret(email="owner@icloud.example")
     assert secret["password"] == "fictional|chatgpt|password"
     assert secret["totp_secret"] == "JBSWY3DPEHPK3PXP"
@@ -280,3 +282,19 @@ def test_inventory_export_history_counts_each_successful_export(workspace_path: 
     assert second["last_exported_at"]
     assert second["sale_status"] == "sold"
     assert second["sold_at"]
+
+
+def test_password_totp_supports_four_dash_separator(tmp_path: Path):
+    """四横线分隔的密码与 TOTP 素材可以直接用于登录。"""
+    store = MailboxStore(tmp_path)
+    result = store.import_text(
+        "password_totp",
+        "demo@example.com----MyPass@@123----UCGB7VRCZXB2OXQ4XK4WT6REZ7LR5PMK",
+    )
+    assert result["parsed"] == 1
+    assert result["invalid"] == 0
+    secret = store.get_secret(email="demo@example.com")
+    assert secret is not None
+    assert secret["email"] == "demo@example.com"
+    assert secret["password"] == "MyPass@@123"
+    assert secret["totp_secret"] == "UCGB7VRCZXB2OXQ4XK4WT6REZ7LR5PMK"

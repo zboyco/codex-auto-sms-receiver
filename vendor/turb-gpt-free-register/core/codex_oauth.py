@@ -45,7 +45,6 @@ from core.openai_auth import (
     build_sentinel_header,
     network_preflight,
 )
-from core import sms_provider
 from curl_cffi import requests as curl_requests
 
 logger = logging.getLogger(__name__)
@@ -810,6 +809,36 @@ def _flow_page_type(payload: dict | None) -> str:
     return ""
 
 
+class PhoneVerificationRequired(Exception):
+    """登录必须由账号持有人完成手机验证，不能继续授权或重试。"""
+
+    def __init__(self):
+        """保留稳定的错误标识，让调度器停止当前账号的重试。"""
+        super().__init__("phone_verification_required: 登录需要手机验证，请在官方页面完成验证后重试")
+
+
+def _requires_phone(payload: dict | None) -> bool:
+    """同时识别明确的手机验证步骤和授权服务器返回的跳转地址。"""
+    if not isinstance(payload, dict):
+        return False
+    if _flow_page_type(payload) in {"add_phone", "phone_verification", "phone_otp", "phone_otp_verification"}:
+        return True
+    for container in (payload, payload.get("data")):
+        if not isinstance(container, dict):
+            continue
+        urls = [container.get(key) for key in ("continue_url", "redirect_url", "url", "next", "location")]
+        page = container.get("page")
+        if isinstance(page, dict) and isinstance(page.get("payload"), dict):
+            urls.append(page["payload"].get("url"))
+        for url in urls:
+            if not isinstance(url, str):
+                continue
+            path = urlparse(url).path.rstrip("/").lower()
+            if path.endswith(("/add-phone", "/phone-verification")):
+                return True
+    return False
+
+
 def _is_login_password_flow(payload: dict | None) -> bool:
     """Return True when the server expects a password or a passwordless choice."""
     return _flow_page_type(payload) == "login_password"
@@ -1032,8 +1061,8 @@ def _submit_mfa_totp(session: BrowserSession, code: str, factor_id: str) -> dict
 # 步骤 2：提交邮箱 OTP
 # ============================================================
 
-def _submit_email_otp(session: BrowserSession, code: str) -> None:
-    """POST email-otp/validate 提交邮箱验证码。带 sentinel(authorize_continue)。"""
+def _submit_email_otp(session: BrowserSession, code: str) -> dict:
+    """提交邮箱验证码，返回下一步授权状态供登录流程检查。"""
     sentinel_resp = request_sentinel_token(session, "authorize_continue")
     sentinel_header, so_header = build_sentinel_header(session, sentinel_resp, "authorize_continue")
     resp = _post_json(
@@ -1065,6 +1094,7 @@ def _submit_email_otp(session: BrowserSession, code: str) -> None:
             f"[Codex] 邮箱 OTP 验证失败 status={resp.status_code}: {(resp.text or '')[:300]}"
         )
     logger.info("[Codex] 邮箱 OTP 验证通过")
+    return _resp_json(resp)
 
 
 # ============================================================
@@ -1094,6 +1124,8 @@ def _do_phone_verification(session: BrowserSession) -> dict:
         - SMS_PROVIDER="grizzly"：GrizzlySMS handler_api.php
         - SMS_PROVIDER="l"：L_API.md 的 /take-phone 和 /fetch-code JSON 接口
     """
+    from core import sms_provider
+
     http = sms_provider._http()
     max_retries = _cfg.SMS_MAX_RETRIES
     provider = _sms_provider_name()
@@ -1225,7 +1257,7 @@ def _select_workspace_and_get_callback(session: BrowserSession, state: str) -> s
     POST workspace/select，然后跟随后续重定向/响应里的 URL 直到命中 localhost:1455 callback。
     返回完整 callback URL（含 code）。
 
-    hint_payload 是手机验证接口的响应：它常直接给出下一步 URL，此时不需要
+    授权响应有时会直接给出下一步 URL，此时不需要
     workspace_id，直接跟随即可。
     """
     hint = getattr(session, "codex_auth_next_payload", None)
@@ -1270,6 +1302,8 @@ def _select_workspace_and_get_callback(session: BrowserSession, state: str) -> s
 
     # 2) 响应 JSON 里给了下一步 URL（continue_url / redirect_url / url / next）
     data = _resp_json(resp)
+    if getattr(session, "codex_login_only", False) and _requires_phone(data):
+        raise PhoneVerificationRequired()
     next_url = None
     for key in ("redirect_url", "continue_url", "url", "next", "location"):
         v = data.get(key)
@@ -1296,6 +1330,8 @@ def _follow_until_callback(session: BrowserSession, url: str, state: str) -> str
     if url.startswith("/"):
         url = "https://auth.openai.com" + url
     for hop in range(_MAX_REDIRECTS):
+        if getattr(session, "codex_login_only", False) and _requires_phone({"url": url}):
+            raise PhoneVerificationRequired()
         if _is_redirect_uri(url):
             return url
         headers = session.get_auth_navigate_headers(referer="https://auth.openai.com/")
@@ -1557,10 +1593,9 @@ def run_codex_oauth(
     skip_phone_verification: bool = False,
 ) -> dict:
     """
-    注册成功后的 Codex OAuth 授权入口（全新 session + 接码方案）。
+    Codex OAuth 授权入口，使用新会话登录现有账号。
 
-    不复用注册的 session：内部新建干净 BrowserSession，从头登录该邮箱，
-    走 邮箱 OTP → 手机短信验证 → 选 workspace → 拿 code → 换 token → 落盘。
+    仅登录模式下，邮箱或 TOTP 验证后若仍要求手机验证，则立即停止。
 
     Args:
         email: 已注册成功的账号邮箱
@@ -1569,6 +1604,7 @@ def run_codex_oauth(
         totp_provider: TOTP 获取回调 fn()->code，不记录密钥或验证码
         proxy: 代理（不传从 PROXY_POOL 抽）
         force: True 时跳过 ENABLE_CODEX_AUTO 开关限制，供手动补跑使用
+        skip_phone_verification: 仅登录已有账号，服务端要求手机验证时终止本次授权
 
     Returns:
         结构化结果 dict。任何异常都被吞掉转 status=failed，不向上抛，不影响注册主流程。
@@ -1594,12 +1630,15 @@ def run_codex_oauth(
             from core.roxy_codex_oauth import run_roxy_codex_oauth
             return run_roxy_codex_oauth(
                 email,
+                skip_phone_verification=skip_phone_verification,
                 otp_provider=otp_provider,
                 proxy=proxy,
                 force=True,
                 password=password,
                 totp_provider=totp_provider,
             )
+        if skip_phone_verification and oauth_driver not in ("protocol", "api", "http", "cloak", "cloakbrowser"):
+            return _codex_result(status="failed", email=email, message="该驱动不支持仅登录模式")
         if oauth_driver in ("browser_use", "browseruse", "browser-use", "bu"):
             from core.browser_use_codex_oauth import run_browser_use_codex_oauth
             return run_browser_use_codex_oauth(email, otp_provider=otp_provider, proxy=proxy, force=True)
@@ -1614,6 +1653,7 @@ def run_codex_oauth(
             try:
                 return run_roxy_codex_oauth(
                     email,
+                    skip_phone_verification=skip_phone_verification,
                     otp_provider=otp_provider,
                     proxy=proxy,
                     force=True,
@@ -1641,6 +1681,7 @@ def run_codex_oauth(
 
     session = BrowserSession(proxy=proxy)
     try:
+        session.codex_login_only = skip_phone_verification
         logger.info("[Codex] 开始授权（全新 session）")
 
         # 1. 授权地址
@@ -1678,12 +1719,16 @@ def run_codex_oauth(
         # 3. 提交邮箱，按账号素材选择邮箱 OTP 或密码 + TOTP 登录。
         otp_after_ts = time.time()
         email_flow = _submit_email(session, email)
+        if skip_phone_verification and _requires_phone(email_flow):
+            raise PhoneVerificationRequired()
         human_delay("form")
 
         next_page_type = ""
         auth_next_payload: dict = {}
         if password_totp_login:
             password_payload = _submit_password(session, str(password))
+            if skip_phone_verification and _requires_phone(password_payload):
+                raise PhoneVerificationRequired()
             human_delay("api")
             factor_id = _extract_totp_factor_id(password_payload, _auth_session_payload(session))
             if not factor_id:
@@ -1699,7 +1744,9 @@ def run_codex_oauth(
                 # Existing accounts commonly land on /log-in/password. The UI's
                 # "use a verification code" action maps to this protocol call.
                 otp_after_ts = time.time()
-                _send_passwordless_email_otp(session)
+                email_flow = _send_passwordless_email_otp(session)
+                if skip_phone_verification and _requires_phone(email_flow):
+                    raise PhoneVerificationRequired()
                 human_delay("api")
             else:
                 detected_page = _flow_page_type(email_flow)
@@ -1734,7 +1781,7 @@ def run_codex_oauth(
                     logger.info("[Codex] 邮箱 OTP 已收到")
                     human_delay("otp_input")
                     try:
-                        _submit_email_otp(session, email_otp)
+                        auth_next_payload = _submit_email_otp(session, email_otp)
                         break
                     except InvalidEmailOtpError as exc:
                         if email_otp_attempt >= max_email_otp_attempts:
@@ -1748,20 +1795,21 @@ def run_codex_oauth(
 
                 otp_after_ts = time.time()
                 if passwordless_email_otp:
-                    _send_passwordless_email_otp(session)
+                    retry_flow = _send_passwordless_email_otp(session)
                 else:
                     retry_flow = _submit_email(session, email)
                     if _is_login_password_flow(retry_flow):
                         passwordless_email_otp = True
-                        _send_passwordless_email_otp(session)
+                        retry_flow = _send_passwordless_email_otp(session)
+                if skip_phone_verification and _requires_phone(retry_flow):
+                    raise PhoneVerificationRequired()
                 human_delay("api")
             human_delay("api")
 
-        # 5. 首次授权需要手机号验证；旧 refresh_token 已失效后的
-        # 重新登录只更新 OAuth 凭证，保留账号原有手机验证状态，不重复接码。
-        phone_payload: dict = {}
+        # 仅登录模式下，必须由用户完成的验证不能降级为选工作区或自动接码。
         if skip_phone_verification:
-            logger.info("[Codex] 重新登录刷新凭证：跳过重复手机号验证")
+            if _requires_phone(auth_next_payload):
+                raise PhoneVerificationRequired()
         elif next_page_type and next_page_type != "add_phone":
             logger.info(
                 "[Codex] 当前会话下一步是 %s，服务端未要求手机号，跳过接码",
@@ -1775,7 +1823,7 @@ def run_codex_oauth(
 
         # 6. 选 workspace → 拿 callback code
         if auth_next_payload:
-            # 手机验证 / MFA 响应里带着下一步 URL 与 auth session，存在 session 上
+            # 授权响应可能带有下一步 URL 与会话信息，存在 session 上
             # 供后续步骤读取；不改动这两个函数的签名，保持旧调用方式可用。
             session.codex_auth_next_payload = auth_next_payload
         callback_url = _select_workspace_and_get_callback(session, state)
@@ -1870,6 +1918,7 @@ def run_codex_oauth(
                 proxy=proxy,
                 force=force,
                 _cpa_reauth_round=_cpa_reauth_round + 1,
+                skip_phone_verification=skip_phone_verification,
                 password=password,
                 totp_provider=totp_provider,
             )

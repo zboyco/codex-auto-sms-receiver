@@ -15,7 +15,6 @@ import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -28,11 +27,9 @@ from .codex_quota import (
     refresh_codex_credential_metadata,
 )
 from .export_history import ExportHistoryStore
-from .hero_catalog import HeroCatalog
-from .hero_pricing import HeroPricingClient, HeroPricingError, filter_price_tiers
 from .mailbox_store import MailboxStore
 from .settings import Settings
-from .sms_config import SmsConfigStore, normalize_hero_countries, normalize_price
+from .login_config import LoginConfigStore
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -83,9 +80,7 @@ def create_app(
     *,
     mailbox_store=None,
     codex_manager=None,
-    sms_config_store=None,
-    hero_catalog=None,
-    hero_pricing=None,
+    login_config_store=None,
     artifact_store=None,
     quota_store=None,
     **_legacy,
@@ -137,8 +132,7 @@ def create_app(
         PERMANENT_SESSION_LIFETIME=timedelta(days=7),
     )
     mailbox_store = mailbox_store or MailboxStore(settings.data_dir)
-    sms_config_store = sms_config_store or SmsConfigStore(settings.project_root / ".env")
-    hero_catalog = hero_catalog or HeroCatalog()
+    login_config_store = login_config_store or LoginConfigStore(settings.project_root / ".env")
     artifact_store = artifact_store or ArtifactStore(settings.data_dir, settings.log_dir)
     quota_store = quota_store or CodexQuotaStore(settings.data_dir)
     export_history = ExportHistoryStore(settings.data_dir)
@@ -222,7 +216,6 @@ def create_app(
             key = str(item.get("email") or "").strip().casefold()
             if key and item.get("exportable") and key not in credentials_by_email:
                 credentials_by_email[key] = item
-        phone_lookup = getattr(artifact_store, "phone_verification_for_account", None)
         for row in rows:
             row["codex_message"] = _redact_log_text(
                 str(row.get("codex_message") or "")
@@ -243,12 +236,6 @@ def create_app(
             row["subscription_source"] = (credential or {}).get("subscription_source")
             row["subscription_error"] = (credential or {}).get("subscription_error")
             row["credential_account_hint"] = (credential or {}).get("account_hint")
-            if credential and not row.get("phone_number") and callable(phone_lookup):
-                verified = phone_lookup(str(row.get("id") or "")) or {}
-                if verified.get("phone_number"):
-                    row["phone_verified"] = True
-                    row["phone_number"] = str(verified.get("phone_number") or "")
-                    row["phone_verified_at"] = verified.get("phone_verified_at")
             recent = latest_jobs.get(email_key)
             row["recent_task"] = _safe_recent_task((recent or {}).get("job"))
         return rows
@@ -301,14 +288,6 @@ def create_app(
             }
         phone_number = str(account.get("phone_number") or "")
         phone_verified_at = account.get("phone_verified_at")
-        if not phone_number:
-            phone_lookup = getattr(artifact_store, "phone_verification_for_account", None)
-            if callable(phone_lookup):
-                verified = phone_lookup(
-                    str(account.get("id") or account.get("_id") or "")
-                ) or {}
-                phone_number = str(verified.get("phone_number") or "")
-                phone_verified_at = verified.get("phone_verified_at")
         return {
             "email": str(account.get("email") or email),
             "state": state,
@@ -558,12 +537,7 @@ def create_app(
                     _overview_cache["counts"],
                 )
 
-            sms_cost_summary, by_acct_cost = artifact_store.sms_cost_cache()
             accounts = _account_rows(jobs)
-            for acc in accounts:
-                c_info = by_acct_cost.get(str(acc.get("id") or "").strip().lower())
-                if c_info:
-                    acc.update(c_info)
             payload = {
                 "ok": True,
                 "browser_available": bool(settings.browser_executable),
@@ -576,12 +550,10 @@ def create_app(
                 ],
                 "pipeline": pipeline_ov,
                 "cooldown_retries": cooldowns,
-                "sms_cost": sms_cost_summary,
             }
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             etag = f'W/"{hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]}"'
             total = len(accounts)
-            verified = sum(1 for a in accounts if a.get("phone_verified"))
             failed = sum(
                 1
                 for a in accounts
@@ -600,8 +572,6 @@ def create_app(
             )
             counts = {
                 "total": total,
-                "phone_verified": verified,
-                "phone_unverified": total - verified,
                 "failed": failed,
                 "active": active,
                 "success": success,
@@ -673,7 +643,6 @@ def create_app(
             if str(job.get("status") or "").lower()
             in {"queued", "running", "retry_wait", "stopping"}
         ]
-        sms_cost_summary, _ = artifact_store.sms_cost_cache()
         resp = jsonify(
             {
                 "ok": True,
@@ -684,7 +653,6 @@ def create_app(
                 "pipeline": payload["pipeline"],
                 "cooldown_retries": payload["cooldown_retries"],
                 "active_jobs": active_jobs,
-                "sms_cost": sms_cost_summary,
             }
         )
         resp.headers["ETag"] = etag
@@ -710,10 +678,6 @@ def create_app(
         def _matches(acc: dict[str, Any]) -> bool:
             st = str(acc.get("codex_status") or "pending").lower()
             has_cred = bool(acc.get("has_credential") or acc.get("credential_id"))
-            if flt == "phone_unverified" and acc.get("phone_verified"):
-                return False
-            if flt == "phone_verified" and not acc.get("phone_verified"):
-                return False
             if flt == "success" and not (has_cred or st == "success"):
                 return False
             if flt == "failed" and (has_cred or st not in {"failed", "stopped", "deactivated"}):
@@ -730,7 +694,6 @@ def create_app(
                         acc.get("source"),
                         acc.get("codex_status"),
                         acc.get("codex_message"),
-                        acc.get("phone_number"),
                     )
                 ).lower()
                 if query not in haystack:
@@ -750,15 +713,6 @@ def create_app(
             page = 1
             size = total
             page_items = filtered
-        sms_cost_summary, by_acct_cost = artifact_store.sms_cost_cache()
-        enriched_items = []
-        for it in page_items:
-            aid_k = str(it.get("id") or "").strip().lower()
-            c_info = by_acct_cost.get(aid_k)
-            if c_info:
-                enriched_items.append({**it, **c_info})
-            else:
-                enriched_items.append(it)
         return jsonify(
             {
                 "ok": True,
@@ -768,9 +722,8 @@ def create_app(
                 "total": total,
                 "total_pages": total_pages,
                 "counts": counts,
-                "sms_cost": sms_cost_summary,
-                "items": enriched_items,
-                "accounts": enriched_items,
+                "items": page_items,
+                "accounts": page_items,
             }
         )
 
@@ -918,98 +871,12 @@ def create_app(
             return jsonify({"ok": False, "error": "该账号没有可打开的取码 URL"}), 404
         return redirect(target, code=302)
 
-    @app.get("/api/sms-config")
-    def get_sms_config():
-        return jsonify({"ok": True, "config": sms_config_store.snapshot()})
-
-    @app.get("/api/hero-sms/catalog")
-    def get_hero_sms_catalog():
-        catalog = hero_catalog.catalog()
-        return jsonify({"ok": True, **catalog})
-
-    def _hero_pricing_client(api_key: str):
-        if hero_pricing is None:
-            return HeroPricingClient(api_key)
-        if hasattr(hero_pricing, "for_api_key"):
-            return hero_pricing.for_api_key(api_key)
-        if callable(hero_pricing) and not hasattr(hero_pricing, "prices"):
-            return hero_pricing(api_key)
-        return hero_pricing
-
-    def _saved_hero_key() -> str:
-        # This is deliberately read from the backend store. Request bodies and
-        # query strings can never override or receive the saved API key.
-        return sms_config_store.reveal_credential("hero")
-
-    @app.get("/api/hero-sms/balance")
-    def get_hero_sms_balance():
-        api_key = _saved_hero_key()
-        if not api_key:
-            return jsonify({"ok": False, "error": "Hero SMS API Key 尚未配置"}), 409
-        try:
-            balance = _hero_pricing_client(api_key).balance()
-        except HeroPricingError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 502
-        except Exception as exc:
-            return jsonify(
-                {
-                    "ok": False,
-                    "error": f"Hero SMS 余额查询失败（{type(exc).__name__}）",
-                }
-            ), 502
-        return jsonify({"ok": True, "provider": "hero", "balance": balance})
-
-    @app.get("/api/getatext/balance")
-    def get_getatext_balance():
-        from .getatext_sms import GetatextSmsAdapter, GetatextSmsError
-
-        api_key = sms_config_store.reveal_credential("getatext")
-        if not api_key:
-            return jsonify({"ok": False, "error": "Getatext API Key 尚未配置"}), 409
-        cfg = sms_config_store.snapshot()
-        service_name = str(cfg.get("getatext_service") or "chatgpt").strip().lower() or "chatgpt"
-        adapter = GetatextSmsAdapter(
-            api_key,
-            service=service_name,
-            proxy_url=str(cfg.get("proxy_pool") or ""),
-        )
-        import requests as _requests
-
-        http = _requests.Session()
-        try:
-            me = adapter.get_me(http)
-            service_info = None
-            try:
-                prices_resp = adapter.get_prices(http)
-                for item in prices_resp.get("prices") or []:
-                    if isinstance(item, dict) and str(item.get("api_name") or "").strip().lower() == service_name:
-                        service_info = {
-                            "service_name": item.get("service_name"),
-                            "api_name": item.get("api_name"),
-                            "price": item.get("price"),
-                            "stock": item.get("stock"),
-                        }
-                        break
-            except Exception:
-                service_info = None
-        except GetatextSmsError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 502
-        except Exception as exc:
-            return jsonify(
-                {"ok": False, "error": f"Getatext 余额查询失败（{type(exc).__name__}）"}
-            ), 502
-        finally:
-            http.close()
-        return jsonify(
-            {
-                "ok": True,
-                "provider": "getatext",
-                "balance": str(me.get("balance") or ""),
-                "name": str(me.get("name") or ""),
-                "service": service_name,
-                "service_info": service_info,
-            }
-        )
+    @app.get("/api/login-config")
+    def get_login_config():
+        """仅向已授权的控制台返回登录配置，代理地址可能含有认证信息。"""
+        if not _sensitive_access_allowed():
+            return jsonify({"ok": False, "error": "登录配置仅允许在已鉴权或本机 WebUI 查看"}), 403
+        return jsonify({"ok": True, "config": login_config_store.snapshot()})
 
     @app.get("/api/system/self-check")
     def system_self_check():
@@ -1017,7 +884,7 @@ def create_app(
         import time as _time
         import requests as _requests
 
-        cfg = sms_config_store.snapshot()
+        cfg = login_config_store.snapshot()
         configured_proxy_raw = str(cfg.get("proxy_pool") or "").strip()
         proxy_list: list[str] = []
         if configured_proxy_raw.startswith("["):
@@ -1059,7 +926,7 @@ def create_app(
         proxies = {"http": configured_proxy, "https": configured_proxy} if configured_proxy else None
         try:
             resp = _requests.get(
-                "https://getatext.com/",
+                "https://auth.openai.com/",
                 proxies=proxies,
                 timeout=6,
             )
@@ -1068,22 +935,14 @@ def create_app(
             if date_hdr:
                 srv_ts = email.utils.parsedate_to_datetime(date_hdr).timestamp()
                 clock_diff = round(_time.time() - srv_ts, 2)
-                clock_source = "getatext.com"
+                clock_source = "auth.openai.com"
         except Exception as exc:
             proxy_ok = False
             proxy_error = type(exc).__name__
 
-        provider = str(cfg.get("provider") or "hero")
-        sms_ready = bool(
-            cfg.get("getatext_credential_configured")
-            if provider == "getatext"
-            else (cfg.get("credential_configured") and cfg.get("countries"))
-        )
         return jsonify(
             {
                 "ok": True,
-                "provider": provider,
-                "sms_ready": sms_ready,
                 "configured_proxy": configured_proxy,
                 "system_proxy": system_proxy,
                 "proxy_ok": proxy_ok,
@@ -1123,170 +982,12 @@ def create_app(
             }
         )
 
-    @app.route("/api/hero-sms/prices", methods=["GET", "POST"])
-    def get_hero_sms_prices():
-        api_key = _saved_hero_key()
-        if not api_key:
-            return jsonify({"ok": False, "error": "Hero SMS API Key 尚未配置"}), 409
-
-        data = request.get_json(silent=True) if request.method == "POST" else None
-        data = data if isinstance(data, dict) else {}
-        requested: object = data.get("countries", data.get("country"))
-        if requested is None and request.method == "GET":
-            repeated = request.args.getlist("country")
-            requested = repeated or request.args.get("countries") or request.args.get("country")
-        config = sms_config_store.snapshot()
-        try:
-            countries = normalize_hero_countries(
-                requested,
-                fallback=config.get("countries") or (config.get("country") or "10",),
-            )
-        except ValueError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 400
-        if not countries:
-            return jsonify({"ok": False, "error": "至少需要 1 个 Hero SMS 国家"}), 400
-
-        try:
-            rows = _hero_pricing_client(api_key).prices(countries)
-        except HeroPricingError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 502
-        except Exception as exc:
-            return jsonify(
-                {
-                    "ok": False,
-                    "error": f"Hero SMS 价格查询失败（{type(exc).__name__}）",
-                }
-            ), 502
-
-        try:
-            directory = hero_catalog.catalog()
-            country_names = {
-                str(item.get("id") or ""): {
-                    "name": str(item.get("name") or ""),
-                    "name_en": str(item.get("name_en") or ""),
-                    "flag": str(item.get("flag") or "🌐"),
-                }
-                for item in directory.get("countries", [])
-                if isinstance(item, dict)
-            }
-        except Exception:
-            country_names = {}
-
-        try:
-            minimum = normalize_price(
-                data.get("min_price", config.get("min_price") or ""),
-                field="最低购买价",
-            )
-            maximum = normalize_price(
-                data.get("max_price", config.get("max_price") or ""),
-                field="价格上限",
-            )
-            preferred = normalize_price(
-                data.get("preferred_price", config.get("preferred_price") or ""),
-                field="指定价格档位",
-            )
-        except ValueError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 400
-        if minimum and maximum and Decimal(minimum) > Decimal(maximum):
-            return jsonify({"ok": False, "error": "最低购买价不能高于价格上限"}), 400
-        if preferred and minimum and Decimal(preferred) < Decimal(minimum):
-            return jsonify({"ok": False, "error": "指定价格档位不能低于最低购买价"}), 400
-        if preferred and maximum and Decimal(preferred) > Decimal(maximum):
-            return jsonify({"ok": False, "error": "指定价格档位不能高于价格上限"}), 400
-        acquire_priority = str(
-            data.get("acquire_priority", config.get("acquire_priority") or "country")
-        ).strip().lower()
-        if acquire_priority not in {"country", "price", "price_high"}:
-            return jsonify({"ok": False, "error": "拿号优先级格式不正确"}), 400
-        for row in rows:
-            eligible = filter_price_tiers(
-                row.get("tiers") or [],
-                min_price=minimum,
-                max_price=maximum,
-            )
-            eligible_prices = {
-                str(item.get("price") or "")
-                for item in eligible
-                if item.get("available")
-            }
-            for tier in row.get("tiers") or []:
-                tier["eligible"] = str(tier.get("price") or "") in eligible_prices
-            available_prices = [
-                str(item.get("price") or "")
-                for item in eligible
-                if item.get("available") and str(item.get("price") or "")
-            ]
-            row["available_in_range"] = bool(available_prices)
-            row["lowest_available_price"] = available_prices[0] if available_prices else None
-            row.update(country_names.get(str(row.get("country") or ""), {}))
-
-        return jsonify(
-            {
-                "ok": True,
-                "provider": "hero",
-                "service": {"code": "dr", "name": "OpenAI"},
-                "filters": {
-                    "min_price": minimum,
-                    "max_price": maximum,
-                    "preferred_price": preferred,
-                    "acquire_priority": acquire_priority,
-                },
-                "countries": rows,
-            }
-        )
-
     @app.get("/api/artifacts")
     def list_artifacts():
         return jsonify({"ok": True, **artifact_store.overview()})
 
-    @app.get("/api/artifacts/sms-stats")
-    def sms_statistics():
-        if not _sensitive_access_allowed():
-            return jsonify({"ok": False, "error": "接码统计仅允许从本机监听的 WebUI 查看"}), 403
-        try:
-            result = artifact_store.sms_statistics()
-        except OSError as exc:
-            return jsonify(
-                {"ok": False, "error": f"无法读取接码日志（{type(exc).__name__}）"}
-            ), 500
-
-        try:
-            directory = hero_catalog.catalog()
-            country_names = {
-                str(item.get("id") or ""): {
-                    "name": str(item.get("name") or ""),
-                    "name_en": str(item.get("name_en") or ""),
-                    "flag": str(item.get("flag") or "🌐"),
-                }
-                for item in directory.get("countries", [])
-                if isinstance(item, dict)
-            }
-        except Exception:
-            country_names = {}
-
-        def with_country_name(row):
-            enriched = dict(row) if isinstance(row, dict) else {}
-            country_id = str(enriched.get("country_id") or "")
-            names = country_names.get(country_id, {})
-            enriched.update(
-                {
-                    "name": names.get("name") or (f"国家 {country_id}" if country_id else "未知国家"),
-                    "name_en": names.get("name_en") or "",
-                    "flag": names.get("flag") or "🌐",
-                }
-            )
-            return enriched
-
-        payload = dict(result) if isinstance(result, dict) else {}
-        payload["countries"] = [
-            with_country_name(row) for row in payload.get("countries", [])
-        ]
-        payload["records"] = [
-            with_country_name(row) for row in payload.get("records", [])
-        ]
-        return jsonify({"ok": True, **payload})
-
     def _download_guard():
+        """敏感文件下载要求本机或已认证会话，并需要用户明确确认。"""
         if not _sensitive_access_allowed():
             return jsonify({"ok": False, "error": "敏感文件仅允许从本机监听的 WebUI 下载"}), 403
         if str(request.args.get("confirmed") or "").lower() not in {"1", "true"}:
@@ -1841,68 +1542,10 @@ def create_app(
             "token_refreshed": bool(refreshed.get("token_refreshed")),
         }
 
-    metadata_executor = ThreadPoolExecutor(
-        max_workers=3, thread_name_prefix="codex-metadata"
-    )
+    # 登录成功即完成任务。仅用户主动请求套餐或额度时才使用已保存的凭证。
     seller_batch_executor = ThreadPoolExecutor(
         max_workers=10, thread_name_prefix="codex-seller-batch"
     )
-    metadata_schedule_lock = threading.Lock()
-    metadata_scheduled: set[str] = set()
-
-    def _schedule_account_metadata_refresh(
-        account_id: str, *, attempt: int = 0, delay: float = 0
-    ) -> None:
-        key = f"{account_id}:{attempt}"
-        with metadata_schedule_lock:
-            if key in metadata_scheduled:
-                return
-            metadata_scheduled.add(key)
-
-        def run() -> None:
-            try:
-                result = _refresh_account_metadata(account_id, include_quota=True)
-                plan_type = str(
-                    result.get("subscription_plan_type") or result.get("plan_type") or ""
-                ).strip().lower()
-                subscription_status = str(result.get("subscription_status") or "")
-                if attempt < 2 and (
-                    plan_type in {"", "free"} or subscription_status != "ok"
-                ):
-                    _schedule_account_metadata_refresh(
-                        account_id,
-                        attempt=attempt + 1,
-                        delay=(30, 120)[attempt],
-                    )
-            except Exception:
-                if attempt < 2:
-                    _schedule_account_metadata_refresh(
-                        account_id,
-                        attempt=attempt + 1,
-                        delay=(30, 120)[attempt],
-                    )
-            finally:
-                with metadata_schedule_lock:
-                    metadata_scheduled.discard(key)
-
-        def submit() -> None:
-            metadata_executor.submit(run)
-
-        if delay > 0:
-            timer = threading.Timer(delay, submit)
-            timer.daemon = True
-            timer.start()
-        else:
-            submit()
-
-    def _queue_success_metadata_refresh(email: str, _credential_path: str | None) -> None:
-        account = mailbox_store.get_secret(email=str(email or ""))
-        if account is not None:
-            _schedule_account_metadata_refresh(str(account.get("id") or ""))
-
-    success_callback_setter = getattr(codex_manager, "set_success_callback", None)
-    if callable(success_callback_setter):
-        success_callback_setter(_queue_success_metadata_refresh)
 
     def _requested_inventory_account_ids(data: dict, noun: str) -> list[str]:
         if data.get("all") is True:
@@ -1965,19 +1608,7 @@ def create_app(
 
     @app.get("/api/seller/inventory")
     def seller_inventory():
-        # Inventory is account-centric: imported accounts remain manageable
-        # before phone verification or OAuth credential creation.
         accounts = _account_rows()
-        def phone_order(row: dict) -> tuple[float, str]:
-            try:
-                verified_at = datetime.fromisoformat(
-                    str(row.get("phone_verified_at") or "").replace("Z", "+00:00")
-                ).timestamp()
-            except (TypeError, ValueError):
-                verified_at = float("inf")
-            return verified_at, str(row.get("email") or "").casefold()
-
-        accounts.sort(key=phone_order)
         quotas = quota_store.list()
         for row in accounts:
             row["quota"] = quotas.get(str(row.get("id") or ""))
@@ -1988,8 +1619,6 @@ def create_app(
             "exported": sum(int(row.get("export_count") or 0) > 0 for row in accounts),
             "export_count": sum(int(row.get("export_count") or 0) for row in accounts),
             "quota_ok": sum((row.get("quota") or {}).get("status") == "ok" for row in accounts),
-            "phone_verified": sum(bool(row.get("phone_verified")) for row in accounts),
-            "phone_unverified": sum(not row.get("phone_verified") for row in accounts),
         }
         return jsonify({"ok": True, "accounts": accounts, "summary": summary})
 
@@ -2110,9 +1739,10 @@ def create_app(
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         needs_credential = any(value != "original" for value in export_formats)
+        # 兼容旧版导出请求中的历史筛选条件，避免静默扩大导出范围。
         phone_state = str(data.get("phone_state") or "all").strip().lower()
         if phone_state not in {"all", "verified", "unverified"}:
-            return jsonify({"ok": False, "error": "接码状态筛选无效"}), 400
+            return jsonify({"ok": False, "error": "历史手机验证状态筛选无效"}), 400
         plan_state = str(data.get("plan_state") or "all").strip().lower()
         if plan_state not in {"all", "plus", "free", "other", "unknown"}:
             return jsonify({"ok": False, "error": "套餐筛选无效"}), 400
@@ -2124,7 +1754,7 @@ def create_app(
             try:
                 parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
             except ValueError as exc:
-                raise ValueError("接码时间筛选格式无效") from exc
+                raise ValueError("历史手机验证时间筛选格式无效") from exc
             return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
         try:
@@ -2133,7 +1763,7 @@ def create_app(
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         if phone_verified_from and phone_verified_to and phone_verified_from > phone_verified_to:
-            return jsonify({"ok": False, "error": "接码开始时间不能晚于结束时间"}), 400
+            return jsonify({"ok": False, "error": "历史手机验证开始时间不能晚于结束时间"}), 400
 
         def matches_phone_filters(row: dict) -> bool:
             if phone_state == "verified" and not row.get("phone_verified"):
@@ -2374,100 +2004,13 @@ def create_app(
             }
         )
 
-    @app.get("/api/sms-balances")
-    def sms_balances_summary():
-        cfg = sms_config_store.snapshot()
-        proxy_raw = str(cfg.get("proxy_pool") or "").strip()
-        proxy_url = ""
-        if proxy_raw.startswith("["):
-            try:
-                parsed = json.loads(proxy_raw)
-                if isinstance(parsed, list) and parsed:
-                    proxy_url = str(parsed[0]).strip()
-            except Exception:
-                proxy_url = ""
-        elif proxy_raw:
-            proxy_url = proxy_raw.splitlines()[0].split(",")[0].strip()
-
-        def _query_getatext():
-            key = sms_config_store.reveal_credential("getatext")
-            if not key:
-                return {"configured": False, "balance": None, "error": ""}
-            import requests as _req
-            from .getatext_sms import GetatextSmsAdapter
-
-            sess = _req.Session()
-            try:
-                adapter = GetatextSmsAdapter(key, service=str(cfg.get("getatext_service") or "chatgpt"), proxy_url=proxy_url)
-                me = adapter.get_me(sess)
-                bal = me.get("balance")
-                return {"configured": True, "balance": str(bal) if bal is not None else None, "error": ""}
-            except Exception as exc:
-                return {"configured": True, "balance": None, "error": str(exc)[:100]}
-            finally:
-                sess.close()
-
-        def _query_hero():
-            key = sms_config_store.reveal_credential("hero")
-            if not key:
-                return {"configured": False, "balance": None, "error": ""}
-            import requests as _req
-            from .hero_sms import HeroSmsAdapter
-
-            sess = _req.Session()
-            try:
-                adapter = HeroSmsAdapter(key, proxy_url=proxy_url)
-                raw = adapter.request(sess, {"action": "getBalance"})
-                bal = str(raw).split(":", 1)[1].strip() if ":" in str(raw) else str(raw).strip()
-                return {"configured": True, "balance": bal, "error": ""}
-            except Exception as exc:
-                return {"configured": True, "balance": None, "error": str(exc)[:100]}
-            finally:
-                sess.close()
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_gt = pool.submit(_query_getatext)
-            f_hero = pool.submit(_query_hero)
-            try:
-                gt_res = f_gt.result(timeout=10)
-            except Exception as exc:
-                gt_res = {"configured": True, "balance": None, "error": type(exc).__name__}
-            try:
-                hero_res = f_hero.result(timeout=10)
-            except Exception as exc:
-                hero_res = {"configured": True, "balance": None, "error": type(exc).__name__}
-        try:
-            from .notifier import alert_config_snapshot, send_webhook_alert
-
-            acfg = alert_config_snapshot(settings.project_root)
-            threshold = float(acfg.get("low_balance_usd") or 0.0)
-            if acfg.get("webhook_configured") and threshold > 0:
-                for label, item in (("Getatext", gt_res), ("HeroSMS", hero_res)):
-                    bal_raw = item.get("balance")
-                    if bal_raw is not None:
-                        try:
-                            bal_val = float(str(bal_raw).replace("$", "").strip())
-                        except ValueError:
-                            continue
-                        if bal_val < threshold:
-                            send_webhook_alert(
-                                f"接码平台低余额告警 ({label})",
-                                f"{label} 当前余额 ${bal_val:.4f}，已低于告警阈值 ${threshold:.2f}，请及时充值。",
-                                project_root=settings.project_root,
-                                dedupe_key=f"low_balance:{label.lower()}",
-                                min_interval_seconds=3600.0,
-                            )
-        except Exception:
-            pass
-        return jsonify({"ok": True, "getatext": gt_res, "hero": hero_res})
-
     from .routes_proxy import create_proxy_blueprint
     from .routes_sse import create_sse_blueprint
 
     app.register_blueprint(
         create_proxy_blueprint(
             settings=settings,
-            sms_config_store=sms_config_store,
+            login_config_store=login_config_store,
             proxy_chain_manager=proxy_chain_manager,
             sensitive_access_allowed=_sensitive_access_allowed,
         )
@@ -2594,10 +2137,11 @@ def create_app(
             return jsonify({"ok": False, "error": f"无法写入 .env：{exc}"}), 500
         return get_driver_config()
 
-    @app.post("/api/sms-config")
-    def save_sms_config():
+    @app.post("/api/login-config")
+    def save_login_config():
+        """任务空闲时更新登录配置，并返回新的可用性状态。"""
         if not _sensitive_access_allowed():
-            return jsonify({"ok": False, "error": "敏感短信凭证仅允许在本机监听模式下保存"}), 403
+            return jsonify({"ok": False, "error": "登录配置仅允许在本机监听模式下保存"}), 403
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
             return jsonify({"ok": False, "error": "请提交 JSON 对象"}), 400
@@ -2605,9 +2149,9 @@ def create_app(
             str(job.get("status") or "") in {"queued", "running", "retry_wait"}
             for job in codex_manager.list_jobs()
         ):
-            return jsonify({"ok": False, "error": "Codex OAuth 任务运行中，请结束后再修改短信配置"}), 409
+            return jsonify({"ok": False, "error": "Codex OAuth 任务运行中，请结束后再修改登录配置"}), 409
         try:
-            config = sms_config_store.save(data)
+            config = login_config_store.save(data)
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         except OSError as exc:
@@ -2641,18 +2185,10 @@ def create_app(
             updates["ALERT_WEBHOOK_URL"] = str(data.get("webhook_url") or "").strip()
         if "telegram_chat_id" in data:
             updates["ALERT_TELEGRAM_CHAT_ID"] = str(data.get("telegram_chat_id") or "").strip()
-        if "low_balance_usd" in data:
-            try:
-                val = max(0.0, float(data.get("low_balance_usd")))
-                updates["ALERT_LOW_BALANCE_USD"] = f"{val:.2f}"
-            except (TypeError, ValueError):
-                return jsonify({"ok": False, "error": "low_balance_usd 必须是数字"}), 400
         if "on_batch_complete" in data:
             updates["ALERT_ON_BATCH_COMPLETE"] = "1" if bool(data.get("on_batch_complete")) else "0"
         if "on_circuit_breaker" in data:
             updates["ALERT_ON_CIRCUIT_BREAKER"] = "1" if bool(data.get("on_circuit_breaker")) else "0"
-        if "sms_auto_failover" in data:
-            updates["SMS_AUTO_FAILOVER"] = "1" if bool(data.get("sms_auto_failover")) else "0"
         if updates:
             env_path = settings.project_root / ".env"
             try:
@@ -2692,28 +2228,13 @@ def create_app(
         from .notifier import send_webhook_alert
 
         res = send_webhook_alert(
-            "Codex 接码机测试通知",
-            "Webhook 告警通道连接正常，将在低余额、代理异常熔断或批次完成时推送。",
+            "Codex 登录测试通知",
+            "Webhook 告警通道连接正常，将在代理异常熔断或批次完成时推送。",
             project_root=settings.project_root,
             webhook_url=override_url,
             async_send=False,
         )
         return jsonify(res), (200 if res.get("ok") else 400)
-
-    @app.post("/api/sms-config/reveal")
-    def reveal_sms_credential():
-        if not _sensitive_access_allowed():
-            return jsonify({"ok": False, "error": "敏感短信凭证仅允许在本机监听模式下显示"}), 403
-        data = request.get_json(silent=True) or {}
-        if not isinstance(data, dict) or data.get("confirmed") is not True:
-            return jsonify({"ok": False, "error": "必须明确确认显示凭证"}), 400
-        try:
-            credential = sms_config_store.reveal_credential("hero")
-        except ValueError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 400
-        if not credential:
-            return jsonify({"ok": False, "error": "Hero SMS 尚未保存 API Key"}), 404
-        return jsonify({"ok": True, "credential": credential})
 
     @app.post("/api/accounts/selected/export")
     def export_selected_accounts():
@@ -2741,53 +2262,6 @@ def create_app(
             )
         except (ValueError, KeyError) as exc:
             return _selection_error(exc)
-
-    @app.post("/api/accounts/phone-unverified/export")
-    def export_phone_unverified_accounts():
-        if not _sensitive_access_allowed():
-            return jsonify({"ok": False, "error": "未接码账号素材仅允许从本机 WebUI 导出"}), 403
-        data = request.get_json(silent=True) or {}
-        if not isinstance(data, dict) or data.get("confirmed") is not True:
-            return jsonify({"ok": False, "error": "导出未接码账号前必须明确确认"}), 400
-        credential_only = data.get("credential_only") is True
-        rows = [
-            row
-            for row in _account_rows()
-            if not row.get("phone_verified")
-            and (not credential_only or row.get("has_credential"))
-        ]
-        rows.sort(key=lambda row: str(row.get("created_at") or row.get("updated_at") or ""))
-        raw_count = data.get("count")
-        if raw_count not in (None, ""):
-            try:
-                count = int(raw_count)
-            except (TypeError, ValueError):
-                return jsonify({"ok": False, "error": "导出数量必须是整数"}), 400
-            if count < 1 or count > 500:
-                return jsonify({"ok": False, "error": "每次可导出 1 - 500 个未接码账号"}), 400
-            if len(rows) < count:
-                return jsonify(
-                    {"ok": False, "error": f"当前未接码账号只有 {len(rows)} 个"}
-                ), 409
-            rows = rows[:count]
-        if not rows:
-            return jsonify({"ok": False, "error": "当前没有未接码账号"}), 409
-        account_ids = [str(row.get("id") or "") for row in rows]
-        try:
-            response = _original_accounts_download(
-                account_ids, "phone-unverified-original-format.zip"
-            )
-        except (ValueError, KeyError) as exc:
-            return _selection_error(exc)
-        response.headers["X-Exported-Account-Count"] = str(len(account_ids))
-        response.headers["X-Account-Phone-Status"] = "unverified"
-        response.headers["X-Account-Scope"] = "seller" if credential_only else "all"
-        if credential_only:
-            try:
-                mailbox_store.record_exports(account_ids)
-            except (ValueError, KeyError) as exc:
-                return _selection_error(exc)
-        return response
 
     @app.delete("/api/accounts/selected")
     def delete_selected_accounts():
@@ -2832,7 +2306,7 @@ def create_app(
     def start_codex_pipeline():
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict) or data.get("confirmed") is not True:
-            return jsonify({"ok": False, "error": "必须确认流水线可能消耗邮箱 OTP 和短信号码"}), 400
+            return jsonify({"ok": False, "error": "请确认使用已导入的账号登录并保存 OAuth 凭证"}), 400
         emails = data.get("emails")
         if not isinstance(emails, list):
             return jsonify({"ok": False, "error": "流水线账号列表格式不正确"}), 400
@@ -2906,7 +2380,7 @@ def create_app(
         data = request.get_json(silent=True) or {}
         email = str(data.get("email") or "").strip()
         if data.get("confirmed") is not True:
-            return jsonify({"ok": False, "error": "必须确认该操作可能消耗邮箱 OTP 和短信号码"}), 400
+            return jsonify({"ok": False, "error": "请确认登录并保存 OAuth 凭证"}), 400
         if not any(str(item.get("email") or "").lower() == email.lower() for item in mailbox_store.list_accounts()):
             return jsonify({"ok": False, "error": "请先导入该已有账号的登录素材"}), 400
         try:
@@ -2923,9 +2397,7 @@ def create_app(
 
     app.extensions["codex_manager"] = codex_manager
     app.extensions["mailbox_store"] = mailbox_store
-    app.extensions["sms_config_store"] = sms_config_store
-    app.extensions["hero_catalog"] = hero_catalog
-    app.extensions["hero_pricing"] = hero_pricing
+    app.extensions["login_config_store"] = login_config_store
     app.extensions["artifact_store"] = artifact_store
     app.extensions["quota_store"] = quota_store
     return app

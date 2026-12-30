@@ -13,7 +13,7 @@ from dotenv import dotenv_values
 from src.mailbox_store import MailboxStore
 from src.artifact_store import ArtifactStore
 from src.settings import Settings
-from src.sms_config import SmsConfigStore
+from src.login_config import LoginConfigStore
 from src.webapp import create_app
 
 
@@ -44,7 +44,7 @@ class FakeCodexManager:
         return {"available": True, "reason": ""}
 
     def runtime_config(self):
-        return {"driver": "protocol", "auth_source": "local", "sms_provider": "hero", "outlook_fetch_mode": "direct"}
+        return {"driver": "protocol", "auth_source": "local", "outlook_fetch_mode": "direct"}
 
     def list_jobs(self):
         return list(self.jobs)
@@ -314,46 +314,6 @@ def test_integration_api_validates_email_and_missing_account(workspace_path: Pat
     ).status_code == 404
 
 
-def test_phone_status_is_exposed_and_unverified_accounts_export_original_format(
-    workspace_path: Path,
-):
-    client, mailbox, _ = _client(workspace_path)
-    unverified = "waiting@example.com----https://mail.test/waiting"
-    verified = "done@example.com----https://mail.test/done"
-    mailbox.import_text("code_url", f"{unverified}\n{verified}")
-    mailbox.update_codex(
-        "done@example.com",
-        status="success",
-        phone_verified=True,
-        phone_number="+15550000001",
-    )
-
-    accounts = client.get("/api/accounts").get_json()["accounts"]
-    by_email = {row["email"]: row for row in accounts}
-    assert by_email["waiting@example.com"]["phone_verified"] is False
-    assert by_email["done@example.com"]["phone_verified"] is True
-
-    denied = client.post("/api/accounts/phone-unverified/export", json={"count": 1})
-    assert denied.status_code == 400
-    exported = client.post(
-        "/api/accounts/phone-unverified/export",
-        json={"count": 1, "confirmed": True},
-    )
-    assert exported.status_code == 200
-    assert exported.headers["X-Exported-Account-Count"] == "1"
-    assert exported.headers["X-Account-Phone-Status"] == "unverified"
-    assert exported.headers["X-Account-Scope"] == "all"
-    with zipfile.ZipFile(io.BytesIO(exported.data)) as archive:
-        content = archive.read("code_url.txt").decode("utf-8")
-        assert unverified in content
-        assert verified not in content
-
-    html = client.get("/").get_data(as_text=True)
-    assert '<option value="phone_unverified">未接码</option>' in html
-    assert '<option value="phone_verified">已接码</option>' in html
-    assert 'id="sellerExportSelected"' in html
-
-
 def test_seller_inventory_export_status_and_quota(monkeypatch, workspace_path: Path):
     data_dir = workspace_path / "data"
     credential_dir = data_dir / "codex_accounts"
@@ -435,8 +395,6 @@ def test_seller_inventory_export_status_and_quota(monkeypatch, workspace_path: P
         "exported": 0,
         "export_count": 0,
         "quota_ok": 0,
-        "phone_verified": 0,
-        "phone_unverified": 3,
     }
     account_ids = [row["id"] for row in inventory["accounts"] if row["has_credential"]]
     refreshed = client.post(
@@ -628,11 +586,8 @@ def test_seller_export_filters_by_phone_verification_time(workspace_path: Path):
     mailbox.path.write_text(json.dumps(records), encoding="utf-8")
 
     inventory = client.get("/api/seller/inventory").get_json()["accounts"]
-    assert [row["email"] for row in inventory] == [
-        "early@example.com",
-        "late@example.com",
-        "unverified@example.com",
-    ]
+    # 默认按导入顺序列出全部账号，旧客户端仍可以显式筛选历史数据。
+    assert [row["email"] for row in inventory] == [row["email"] for row in mailbox.list_accounts()]
 
     late = client.post(
         "/api/seller/export",
@@ -1004,7 +959,7 @@ def test_health_is_public(workspace_path: Path):
     }
 
 
-def test_index_contains_sms_credential_visibility_toggle(workspace_path: Path):
+def test_index_supports_login_and_credential_export_without_sms(workspace_path: Path):
     client, _, _ = _client(workspace_path)
     response = client.get("/")
     assert response.status_code == 200
@@ -1022,16 +977,24 @@ def test_index_contains_sms_credential_visibility_toggle(workspace_path: Path):
     assert "email|密码|2FA密钥" in html
     assert "不是 iCloud 等邮箱的密码" in html
     assert "动态验证码在本机生成，不读取邮箱" in html
-    assert "Hero SMS 接码" in html
-    assert "批量处理账号" in html
+    assert "登录设置" in html
+    assert "/api/login-config" in html
+    assert 'id="saveLoginConfig"' in html
+    assert 'id="emailOtpWait"' in html
+    assert 'id="proxyPoolInput"' in html
+    assert 'id="oauthDriverSelect"' in html
+    assert '<option value="all" selected>全部账号</option>' in html
+    for removed in ("Hero SMS", "HeroSMS", "Getatext", "接码", "phone_verified", "sms-config", "sms-balances", "sms-stats"):
+        assert removed not in html
+    assert "登录并获取凭证" in html
     assert "账号与任务" in html
-    assert "凭证与统计" in html
+    assert "成功凭证" in html
     assert "运行日志" in html
     assert 'id="credentialSelectedCount"' in html
     assert 'id="sellerRefreshAllQuota"' in html
     assert 'id="sellerReloginCredentials"' in html
     assert "/api/seller/credentials/relogin" in html
-    assert "只刷新凭证，不重复接码" in html
+    assert "登录成功后会更新凭证" in html
     assert 'id="accountFormatDialog"' in html
     assert 'data-account-format="${esc(id)}"' in html
     assert "/api/accounts/${encodeURIComponent(accountId)}/formats/reveal" in html
@@ -1076,47 +1039,16 @@ def test_index_contains_sms_credential_visibility_toggle(workspace_path: Path):
     assert 'data-seller-export-format value="sub2api"' in html
     assert 'id="selectFilteredAccounts"' in html
     assert 'id="selectAllManageAccounts"' in html
-    assert 'id="accountPhoneVerifiedFrom"' in html
-    assert 'id="accountPhoneVerifiedTo"' in html
-    assert 'id="clearAccountTimeFilter"' in html
-    assert "function accountMatchesPhoneTime" in html
-    assert 'id="sellerPhoneVerifiedFrom"' in html
-    assert 'id="sellerPhoneVerifiedTo"' in html
-    assert 'id="clearSellerPhoneTime"' in html
-    assert "function sellerMatchesPhoneTime" in html
-    assert 'data-seller-time-preset="today"' in html
-    assert 'data-seller-time-preset="7d"' in html
-    assert 'data-seller-time-preset="custom">自定义' in html
-    assert '<option value="verified" selected>已经接码</option>' in html
-    assert "setSellerTimePreset('all');switchWorkspace('accounts')" in html
-    assert 'class="active" data-seller-time-preset="all"' in html
-    assert "sellerTimePreset='all'" in html
-    assert "if(preset==='custom'){start=new Date(today);end=new Date(now)}" in html
-    assert '<strong id="sellerDateRangeLabel">全部接码时间</strong>' in html
-    assert "结束时间，默认当前时间" in html
-    assert 'data-seller-time-preset="30m"' in html
-    assert 'data-seller-time-preset="1h"' in html
-    assert 'data-seller-time-preset="6h"' in html
-    assert 'data-seller-time-preset="24h"' in html
-    assert 'id="sellerPhoneVerifiedFrom" type="datetime-local" step="60"' in html
-    assert 'id="sellerPhoneVerifiedTo" type="datetime-local" step="60"' in html
-    assert "function sellerLocalMinuteValue" in html
     assert 'id="sellerPlanFilter"' in html
     assert '<option value="plus">Plus</option>' in html
     assert "function sellerPlanType" in html
     assert "function normalizeSellerPlan" in html
     assert "chatgptplusplan:'plus'" in html
     assert "plan_state:planState" in html
-    assert "seller-phone-time-cell" in html
-    assert "phoneHeader.textContent='接码时间'" in html
     assert 'id="sellerRangeSelect"' in html
     assert 'id="sellerRangeHint"' in html
     assert "function applySellerVisibleRange" in html
     assert "event.shiftKey" in html
-    assert 'id="sellerOpenDateRange"' in html
-    assert 'id="sellerDateRangeDialog"' in html
-    assert 'id="sellerCalendarDays"' in html
-    assert "function renderSellerCalendar" in html
     assert "showModal()" in html
     assert 'data-seller-quick-select="10"' in html
     assert 'data-seller-quick-select="20"' in html
@@ -1140,7 +1072,6 @@ def test_index_contains_sms_credential_visibility_toggle(workspace_path: Path):
     assert "function applyAccountVisibleRange" in html
     assert "accountManageShiftPressed" in html
     assert "event.shiftKey" in html
-    assert 'value="phone_unverified"' in html
     assert 'value="filtered"' in html
     assert 'value="batch"' in html
     assert 'id="pipelineScopePreview"' in html
@@ -1155,50 +1086,8 @@ def test_index_contains_sms_credential_visibility_toggle(workspace_path: Path):
     assert response.data.count(b'id="startPipeline"') == 1
     element_ids = re.findall(r'\bid="([^"]+)"', html)
     assert len(element_ids) == len(set(element_ids))
-    assert b'id="toggleSmsCredential"' in response.data
-    assert "Hero SMS API Key" in response.get_data(as_text=True)
-    assert ".hero-provider .hero-service-icon{color:#05251d" in html
-    assert b'id="heroCountrySearch"' in response.data
-    assert b'id="heroCountryOptions"' in response.data
-    assert b'id="heroCountrySelect"' not in response.data
-    assert b'role="combobox"' in response.data
-    assert b'aria-autocomplete="list"' in response.data
-    assert b'aria-haspopup="listbox"' in response.data
-    assert "输入中文或英文国名" in response.get_data(as_text=True)
-    assert b'matchingHeroCountries' in response.data
-    assert b'handleHeroCountrySearchKey' in response.data
-    assert b'id="providerOrder"' not in response.data
-    assert b'GrizzlySMS' not in response.data
-    assert b'id="lApiBase"' not in response.data
-    assert b'id="hApiBase"' not in response.data
-    assert b'id="heroMinPrice"' not in response.data
-    assert b'id="heroMaxPrice"' in response.data
-    assert b'id="heroPreferredPrice"' not in response.data
-    assert b'id="heroAcquirePriority"' not in response.data
-    assert b'id="queryHeroBalance"' in response.data
-    assert b'id="queryHeroOffers"' in response.data
-    assert b'/api/hero-sms/prices' in response.data
-    assert b'id="heroQueuePreview"' in response.data
-    assert b'data-country-drag=' in response.data
-    assert b'draggable="true"' in response.data
-    assert b'reorderHeroCountry' in response.data
-    assert "拖动整条卡片可排序" in html
-    assert "data-drag-label=\"正在拖动：${esc(name)}\"" in html
-    assert "松开放到这里" in html
-    assert "const row=event.target.closest('[data-country-row]')" in html
-    assert ".hero-selected-actions,button,input,select,textarea,a" in html
-    assert b'<details class="hero-advanced" open>' in response.data
-    assert b'id="heroMaxPrice" type="number" min="0" step="0.0001" inputmode="decimal" value="0.11"' in response.data
-    assert b'id="smsMaxRetries" type="number" min="1" max="50" value="10"' in response.data
-    assert b'id="smsCodeWait" type="number" min="30" max="600" value="30"' in response.data
-    assert "国家优先队列" in response.get_data(as_text=True)
-    assert "前一个国家无号时，会自动尝试下一个" in response.get_data(as_text=True)
-    assert "保存并使用此优先队列" in response.get_data(as_text=True)
-    assert "选择服务" not in response.get_data(as_text=True)
-    assert b'id="runtimeConfig"' not in response.data
-    assert b"acquire_priority:'country'" in response.data
     assert b'data-view="accounts"' in response.data
-    assert b'data-view="sms"' in response.data
+    assert b'data-view="settings"' in response.data
     assert b'data-view="results"' in response.data
     assert b'data-view="logs"' in response.data
     assert b'data-view="accounts" aria-current="page"' in response.data
@@ -1253,137 +1142,11 @@ def test_index_contains_sms_credential_visibility_toggle(workspace_path: Path):
     assert b'id="downloadSelectedLog"' in response.data
     assert b'data-view-log=' not in response.data
     assert b'/api/artifacts/logs/' in response.data
-    assert b'id="smsStatsCard"' in response.data
-    assert b'id="smsStatsOverview"' in response.data
-    assert b'id="smsCountryStats"' in response.data
-    assert b'id="smsNumberRecords"' in response.data
-    assert b'id="refreshSmsStats"' not in response.data
-    assert b'/api/artifacts/sms-stats' in response.data
-    assert "接码统计" in response.get_data(as_text=True)
-    assert "按国家统计" in response.get_data(as_text=True)
-    assert "完整号码" in response.get_data(as_text=True)
-    assert b'scope="col"' in response.data
     assert "时间、状态和内容" in response.get_data(as_text=True)
     assert "OpenTelemetry" not in response.get_data(as_text=True)
     assert "SeverityNumber" not in response.get_data(as_text=True)
     assert b"limit:'100'" in response.data
     assert b"order:'desc'" in response.data
-
-
-def test_hero_catalog_api_returns_named_countries(workspace_path: Path):
-    class FakeCatalog:
-        def catalog(self):
-            return {
-                "source": "live",
-                "updated_at": "2026-07-28T00:00:00+00:00",
-                "service": {"code": "dr", "name": "OpenAI"},
-                "countries": [
-                    {
-                        "id": "52",
-                        "name": "泰国",
-                        "name_en": "Thailand",
-                        "flag": "🇹🇭",
-                        "popular": True,
-                    }
-                ],
-            }
-
-    mailbox = MailboxStore(workspace_path / "data")
-    app = create_app(
-        _settings(workspace_path),
-        mailbox_store=mailbox,
-        codex_manager=FakeCodexManager(),
-        hero_catalog=FakeCatalog(),
-    )
-    client = app.test_client()
-
-    response = client.get("/api/hero-sms/catalog")
-    assert response.status_code == 200
-    body = response.get_json()
-    assert body["countries"][0]["name"] == "泰国"
-    assert body["countries"][0]["id"] == "52"
-
-
-def test_hero_balance_and_filtered_price_endpoints_use_saved_backend_key(workspace_path: Path):
-    class FakeSmsStore:
-        def snapshot(self):
-            return {
-                "countries": ["33", "187"],
-                "country": "33",
-                "min_price": "0.05",
-                "max_price": "0.10",
-                "preferred_price": "0.075",
-                "acquire_priority": "country",
-            }
-
-        def reveal_credential(self, provider):
-            assert provider == "hero"
-            return "backend-only-key"
-
-    class FakePricing:
-        def balance(self):
-            return {"amount": "9.5"}
-
-        def prices(self, countries):
-            assert countries == ["33", "187"]
-            return [
-                {
-                    "country": "33",
-                    "tiers": [
-                        {"price": "0.04", "stock": 3, "available": True},
-                        {"price": "0.08", "stock": 2, "available": True},
-                    ],
-                },
-                {
-                    "country": "187",
-                    "tiers": [{"price": "0.12", "stock": 4, "available": True}],
-                },
-            ]
-
-    class FakeCatalog:
-        def catalog(self):
-            return {
-                "source": "live",
-                "countries": [
-                    {"id": "33", "name": "哥伦比亚", "name_en": "Colombia", "flag": "🇨🇴"},
-                    {"id": "187", "name": "美国", "name_en": "United States", "flag": "🇺🇸"},
-                ],
-            }
-
-    app = create_app(
-        _settings(workspace_path),
-        mailbox_store=MailboxStore(workspace_path / "data"),
-        codex_manager=FakeCodexManager(),
-        sms_config_store=FakeSmsStore(),
-        hero_catalog=FakeCatalog(),
-        hero_pricing=FakePricing(),
-    )
-    client = app.test_client()
-
-    balance = client.get("/api/hero-sms/balance")
-    assert balance.status_code == 200
-    assert balance.get_json()["balance"] == {"amount": "9.5"}
-    assert "backend-only-key" not in balance.get_data(as_text=True)
-
-    prices = client.post(
-        "/api/hero-sms/prices",
-        json={
-            "countries": ["33", "187"],
-            "min_price": "0.06",
-            "max_price": "0.09",
-            "preferred_price": "0.075",
-            "acquire_priority": "price",
-        },
-    )
-    assert prices.status_code == 200
-    body = prices.get_json()
-    assert body["filters"]["min_price"] == "0.06"
-    assert body["filters"]["max_price"] == "0.09"
-    assert body["filters"]["acquire_priority"] == "price"
-    assert body["countries"][0]["tiers"][0]["eligible"] is False
-    assert body["countries"][0]["tiers"][1]["eligible"] is True
-    assert body["countries"][1]["available_in_range"] is False
-    assert "backend-only-key" not in prices.get_data(as_text=True)
 
 
 def test_artifact_listing_and_confirmed_downloads(workspace_path: Path):
@@ -1698,70 +1461,6 @@ def test_webui_rejects_non_loopback_host(workspace_path: Path):
         )
 
 
-def test_sms_statistics_api_adds_country_names_and_keeps_auth_secrets_private(workspace_path: Path):
-    class FakeArtifactStore:
-        def sms_statistics(self):
-            return {
-                "generated_at": "2026-07-29T00:00:00+00:00",
-                "price_note": "价格为 Hero SMS 取号报价，不代表最终实际扣费。",
-                "success_rate_note": "成功率 = 验证通过号码数 / 已取号码数。",
-                "summary": {
-                    "numbers_acquired": 1,
-                    "sms_sent": 1,
-                    "codes_received": 0,
-                    "verified": 0,
-                    "failed": 1,
-                    "pending": 0,
-                    "success_rate": 0.0,
-                    "priced_numbers": 1,
-                    "quoted_total": "0.275",
-                    "quoted_average": "0.275",
-                },
-                "countries": [{"country_id": "10", "numbers_acquired": 1}],
-                "records": [
-                    {
-                        "id": "opaque-row-id",
-                        "country_id": "10",
-                        "phone_number": "+84987650644",
-                        "price": "0.275",
-                        "status": "rate_limited",
-                        "status_label": "请求过多",
-                    }
-                ],
-            }
-
-        def overview(self):
-            return {"credentials": [], "logs": [], "counts": {}}
-
-    class FakeCatalog:
-        def catalog(self):
-            return {
-                "countries": [
-                    {"id": "10", "name": "越南", "name_en": "Vietnam", "flag": "🇻🇳"}
-                ]
-            }
-
-    app = create_app(
-        _settings(workspace_path),
-        mailbox_store=MailboxStore(workspace_path / "data"),
-        codex_manager=FakeCodexManager(),
-        artifact_store=FakeArtifactStore(),
-        hero_catalog=FakeCatalog(),
-    )
-    client = app.test_client()
-
-    response = client.get("/api/artifacts/sms-stats")
-
-    assert response.status_code == 200
-    body = response.get_json()
-    assert body["countries"][0]["name"] == "越南"
-    assert body["records"][0]["flag"] == "🇻🇳"
-    assert body["records"][0]["phone_number"] == "+84987650644"
-    serialized = response.get_data(as_text=True)
-    assert "activation_id" not in serialized
-    assert "123456" not in serialized
-
-
 def test_webui_allows_ipv6_loopback_host(workspace_path: Path):
     settings = _settings(workspace_path)
     settings = Settings(
@@ -1780,88 +1479,6 @@ def test_webui_allows_ipv6_loopback_host(workspace_path: Path):
     )
     client = app.test_client()
     assert client.get("/").status_code == 200
-
-
-def test_sms_config_can_be_saved_without_returning_secret(workspace_path: Path, monkeypatch):
-    for key in (
-        "SMS_PROVIDER",
-        "SMS_API_KEY",
-        "HERO_SMS_API_KEY",
-        "SMS_COUNTRY",
-        "SMS_SERVICE",
-        "SMS_MAX_RETRIES",
-        "SMS_CODE_WAIT",
-        "L_API_BASE",
-        "L_ADMIN_AUTH_CODE",
-        "L_PHONE_PREFIX",
-        "H_API_BASE",
-        "H_ADMIN_AUTH_CODE",
-        "H_PHONE_PREFIX",
-        "H_PHONE_ACQUIRE_MODE",
-        "HERO_SMS_COUNTRIES",
-        "HERO_SMS_MIN_PRICE",
-        "HERO_SMS_MAX_PRICE",
-        "HERO_SMS_PREFERRED_PRICE",
-        "HERO_SMS_ACQUIRE_PRIORITY",
-        "HERO_SMS_REUSE_ENABLED",
-    ):
-        monkeypatch.delenv(key, raising=False)
-    mailbox = MailboxStore(workspace_path / "data")
-    codex = FakeCodexManager()
-    sms_store = SmsConfigStore(workspace_path / ".env")
-    app = create_app(
-        _settings(workspace_path),
-        mailbox_store=mailbox,
-        codex_manager=codex,
-        sms_config_store=sms_store,
-    )
-    client = app.test_client()
-
-    response = client.post(
-        "/api/sms-config",
-        json={
-            "provider": "hero",
-            "countries": ["187", "33"],
-            "service": "dr",
-            "min_price": "0.05",
-            "max_price": "0.10",
-            "preferred_price": "0.075",
-            "acquire_priority": "price",
-            "max_retries": 10,
-            "code_wait": 120,
-            "credential": "hero-secret",
-            "clear_credential": False,
-        },
-    )
-
-    assert response.status_code == 200
-    body = response.get_json()
-    assert body["config"]["credentials_configured"] == {"hero": True}
-    assert body["config"]["countries"] == ["187", "33"]
-    assert "hero-secret" not in response.get_data(as_text=True)
-    values = dotenv_values(workspace_path / ".env")
-    assert values["HERO_SMS_API_KEY"] == "hero-secret"
-    assert values["SMS_PROVIDER"] == "hero"
-    assert values["SMS_SERVICE"] == "dr"
-
-    hidden = client.get("/api/sms-config")
-    assert "hero-secret" not in hidden.get_data(as_text=True)
-    revealed = client.post(
-        "/api/sms-config/reveal",
-        json={"confirmed": True},
-    )
-    assert revealed.status_code == 200
-    assert revealed.get_json()["credential"] == "hero-secret"
-
-
-def test_sms_config_rejects_non_hero_provider(workspace_path: Path):
-    client, _, _ = _client(workspace_path)
-    response = client.post(
-        "/api/sms-config",
-        json={"provider": "unsupported", "countries": ["33"]},
-    )
-    assert response.status_code == 400
-    assert "Hero SMS" in response.get_json()["error"]
 
 
 def test_integration_status_batch_and_codex_manager_append(workspace_path: Path):
@@ -1890,7 +1507,6 @@ def test_integration_status_batch_and_codex_manager_append(workspace_path: Path)
 
     # Verify CodexJobManager.start_batch(append=True) / submit_or_append attaches to active pipeline
     from src.codex_service import CodexJobManager
-    from src.settings import Settings
 
     mgr = CodexJobManager(
         Settings(
@@ -1916,11 +1532,72 @@ def test_integration_status_batch_and_codex_manager_append(workspace_path: Path)
     assert p2["appended"] == 1
     assert len(mgr._pipeline_mailboxes[p1["id"]]) == 2
 
-    # 403 circuit-break / SMS timeout failures are retryable with proxy rotation
-    code, retryable, _ = mgr._failure_info(
-        "当前 BrowserSession 已熔断冷却（剩余 880s）：HTTP 403 from https://auth.openai.com/api/accounts/phone-otp/validate"
-    )
-    assert retryable is True and code == "transient_challenge_or_sms"
-    code2, retryable2, _ = mgr._failure_info("等待短信验证码超时")
-    assert retryable2 is True and code2 == "transient_challenge_or_sms"
 
+def test_login_config_is_independent_of_old_sms_secrets(workspace_path: Path, monkeypatch):
+    """更新邮箱验证码、代理和任务配置不要求平台密钥，也不改写旧密钥。"""
+    env = workspace_path / ".env"
+    env.write_text("# preserved\nHERO_SMS_API_KEY=old-secret\nGETATEXT_API_KEY=secret-2\n", encoding="utf-8")
+    payload = {
+        "email_otp_wait": 110,
+        "email_otp_poll_interval": 4,
+        "email_otp_attempts": 2,
+        "job_timeout_seconds": 500,
+        "pipeline_max_concurrency": 4,
+        "proxy_pool": "http://127.0.0.1:8000",
+    }
+    for key in ("GENERIC_API_OTP_MAX_WAIT", "GENERIC_API_OTP_POLL_INTERVAL",
+                "GENERIC_API_OTP_ATTEMPTS", "CODEX_JOB_TIMEOUT_SECONDS",
+                "CODEX_PIPELINE_MAX_CONCURRENCY", "PROXY_POOL"):
+        monkeypatch.setenv(key, "")
+    client = create_app(
+        _settings(workspace_path), login_config_store=LoginConfigStore(env),
+        codex_manager=FakeCodexManager(),
+    ).test_client()
+    result = client.post("/api/login-config", json=payload)
+    assert result.status_code == 200
+    assert result.get_json()["config"] == payload
+    assert client.get("/api/login-config").get_json()["config"] == payload
+    assert "secret" not in result.get_data(as_text=True)
+    values = dotenv_values(env)
+    assert values["HERO_SMS_API_KEY"] == "old-secret"
+    assert values["GETATEXT_API_KEY"] == "secret-2"
+    assert values["GENERIC_API_OTP_MAX_WAIT"] == "110"
+    assert "SMS_PROVIDER" not in values
+    before = env.read_bytes()
+    for invalid in ({"email_otp_wait": 1}, {"job_timeout_seconds": 0},
+                    {"pipeline_max_concurrency": 21}, {"proxy_pool": "url\nINJECT=1"}):
+        assert client.post("/api/login-config", json=invalid).status_code == 400
+    assert env.read_bytes() == before
+
+
+def test_sms_endpoints_are_not_registered(workspace_path: Path):
+    """旧配置、费用、取号和密钥接口均不可用。"""
+    client, _, _ = _client(workspace_path)
+    for path in ("/api/sms-config", "/api/hero-sms/catalog", "/api/hero-sms/prices",
+                 "/api/hero-sms/balance", "/api/getatext/balance", "/api/sms-balances",
+                 "/api/artifacts/sms-stats"):
+        assert client.get(path).status_code == 404
+    for path in ("/api/sms-config", "/api/sms-config/reveal", "/api/accounts/phone-unverified/export"):
+        assert client.post(path, json={"confirmed": True}).status_code == 404
+    for path in ("/api/status", "/api/accounts", "/api/overview"):
+        assert "sms_cost" not in client.get(path).get_json()
+
+
+def test_self_check_contacts_only_login_host(workspace_path: Path, monkeypatch):
+    """手动环境自检只探测登录站点，不联系旧短信服务。"""
+    from types import SimpleNamespace
+
+    requests = []
+
+    def probe(url, **kwargs):
+        """记录网络探测目标并返回模拟的服务器时间。"""
+        requests.append(url)
+        return SimpleNamespace(status_code=200, headers={"Date": "Sun, 06 Nov 1994 08:49:37 GMT"})
+
+    monkeypatch.setattr("requests.get", probe)
+    client, _, _ = _client(workspace_path)
+    data = client.get("/api/system/self-check").get_json()
+    assert requests == ["https://auth.openai.com/"]
+    assert data["proxy_ok"]
+    assert data["clock_source"] == "auth.openai.com"
+    assert "sms_ready" not in data

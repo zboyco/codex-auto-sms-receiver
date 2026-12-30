@@ -1,11 +1,11 @@
 # 邮箱任务 API 对接 README
 
-该 API 适合同一台电脑上的另一个项目调用。调用方只需传送邮箱地址，然后查询处理状态。邮箱密码、取码 URL、验证码、OAuth Token 和凭证文件都保留在 Codex Auto SMS Receiver 本机数据目录中，API 只返回布尔状态和任务进度。
+该 API 适合同一台电脑上的另一个项目调用。调用方只需传送邮箱地址，然后查询处理状态。邮箱密码、取码 URL、验证码、OAuth Token 和凭证文件都保留在本机数据目录中，集成接口返回账号状态和任务进度。
 
 ## 1. 准备
 
-1. 启动接码机，默认地址为 `http://127.0.0.1:5015`。
-2. 先在接码机 WebUI 导入邮箱及取码素材。
+1. 启动登录服务，默认地址为 `http://127.0.0.1:5015`。
+2. 先在登录服务 WebUI 导入已有账号及邮箱验证码或 TOTP 登录素材。
 3. 另一个项目只保存邮箱地址，不保存验证码或凭证。
 
 ## 2. 提交邮箱任务
@@ -70,7 +70,7 @@ curl --get "http://127.0.0.1:5015/api/v1/integration/accounts/status" \
 | `retry_wait` | 等待重试 |
 | `paused` | 已暂停 |
 | `completed` | 任务已完成，正在确认凭证归档 |
-| `ready` | 凭证已归档在接码机本地 |
+| `ready` | 凭证已归档在登录服务本地 |
 | `failed` | 任务失败 |
 | `stopped` | 任务已停止 |
 
@@ -105,7 +105,7 @@ while True:
     response.raise_for_status()
     account = response.json()["account"]
     if account["state"] == "ready" and account["credential_ready"]:
-        print("处理完成，凭证已保存在接码机")
+        print("处理完成，凭证已保存在登录服务")
         break
     if account["state"] in {"failed", "stopped"}:
         raise RuntimeError(account.get("task") or account["state"])
@@ -144,7 +144,7 @@ for (;;) {
 | HTTP | `error` | 含义 |
 | --- | --- | --- |
 | 400 | `invalid_email` | 邮箱缺失或格式错误 |
-| 404 | `account_not_found` | 该邮箱尚未导入接码机 |
+| 404 | `account_not_found` | 该邮箱尚未导入登录服务 |
 | 409 | `job_start_failed` | 任务管理器未接受该任务 |
 
 ## 8. 数据边界
@@ -153,6 +153,7 @@ API 响应中不包含以下字段：
 
 - 邮箱密码、Refresh Token、TOTP 密钥、取码 URL、验证码。
 - OAuth Access Token、OAuth Refresh Token、凭证文件路径或凭证原文。
-- 手机号码原文。
+
+旧账号的 `phone_verified`、`phone_number`、`phone_verified_at` 字段可能包含历史记录。新登录不会采集或更新这些字段。请使用 `credential_ready` 判断凭证是否就绪。需要手机验证时，任务会停止，调用方应提示账号持有人在官方页面完成验证。
 
 对接服务默认只监听 `127.0.0.1`，另一个项目应与它运行在同一台电脑上。

@@ -189,7 +189,7 @@ def test_managed_app_preserves_receiver_and_adds_manager_routes(tmp_path):
     manager = client.get("/manager")
     page = manager.get_data(as_text=True)
     assert manager.status_code == 200
-    assert "接码与 OAuth 管理" in page
+    assert "OAuth 登录与凭证管理" in page
     assert "Session / Token 格式转换" in page
     assert 'href="/"' in page
     assert 'href="/tools/session-converter/"' in page

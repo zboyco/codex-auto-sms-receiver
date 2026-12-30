@@ -1,1 +1,1 @@
-"""Codex Auto SMS Receiver application package."""
+"""Codex OAuth 登录与凭证管理。"""

@@ -86,24 +86,16 @@ def test_submit_mfa_totp_uses_current_factor_schema(monkeypatch):
 def test_run_codex_only_passes_custom_email_otp_provider(monkeypatch):
     calls = {}
     cleaned = []
-    restored = []
 
     class FakeCodex:
-        sms_provider = object()
-
         @staticmethod
-        def run_codex_oauth(email, otp_provider, proxy, force):
+        def run_codex_oauth(email, otp_provider, proxy, force, skip_phone_verification):
+            assert skip_phone_verification is True
             calls.update(email=email, proxy=proxy, force=force)
             calls["otp"] = otp_provider(email, 123.0)
             return {"ok": True, "status": "success", "file_path": "credential.json"}
 
-    monkeypatch.setenv("SMS_PROVIDER", "hero")
     monkeypatch.setattr(upstream_bridge, "_ensure_upstream_imports", lambda settings: FakeCodex())
-    monkeypatch.setattr(
-        upstream_bridge,
-        "install_hero_sms_patch",
-        lambda provider: SimpleNamespace(restore=lambda: restored.append(provider)),
-    )
     monkeypatch.setattr(
         upstream_bridge,
         "_outlook_otp_provider",
@@ -125,7 +117,6 @@ def test_run_codex_only_passes_custom_email_otp_provider(monkeypatch):
     assert result["ok"] is True
     assert calls == {"email": "owner@example.com", "proxy": None, "force": True, "otp": "654321"}
     assert cleaned == [True]
-    assert restored == [FakeCodex.sms_provider]
 
 
 def test_credential_reauth_skips_sms_patch_and_phone_verification(monkeypatch):
@@ -133,8 +124,6 @@ def test_credential_reauth_skips_sms_patch_and_phone_verification(monkeypatch):
     cleaned = []
 
     class FakeCodex:
-        sms_provider = object()
-
         @staticmethod
         def run_codex_oauth(
             email, otp_provider, proxy, force, skip_phone_verification=False
@@ -149,11 +138,6 @@ def test_credential_reauth_skips_sms_patch_and_phone_verification(monkeypatch):
             return {"ok": True, "status": "success", "file_path": "credential.json"}
 
     monkeypatch.setattr(upstream_bridge, "_ensure_upstream_imports", lambda settings: FakeCodex())
-    monkeypatch.setattr(
-        upstream_bridge,
-        "install_hero_sms_patch",
-        lambda provider: (_ for _ in ()).throw(AssertionError("SMS patch must not run")),
-    )
     monkeypatch.setattr(
         upstream_bridge,
         "_outlook_otp_provider",
@@ -203,6 +187,7 @@ def test_generic_api_otp_provider_uses_extended_wait_and_allows_one_resend(monke
     monkeypatch.setattr(generic_api_mail_client, "fetch_latest_otp", fake_fetch)
     monkeypatch.delenv("GENERIC_API_OTP_MAX_WAIT", raising=False)
     monkeypatch.delenv("GENERIC_API_OTP_POLL_INTERVAL", raising=False)
+    monkeypatch.setenv("GENERIC_API_OTP_ATTEMPTS", "2")
     provider, cleanup = upstream_bridge._generic_api_otp_provider(
         {
             "email": "owner@example.com",
@@ -247,11 +232,8 @@ def test_generic_api_otp_provider_allows_bounded_polling_overrides(monkeypatch):
 
 def test_run_codex_only_passes_password_and_local_totp_without_mailbox(monkeypatch):
     calls = {}
-    restored = []
 
     class FakeCodex:
-        sms_provider = object()
-
         @staticmethod
         def run_codex_oauth(
             email,
@@ -260,7 +242,9 @@ def test_run_codex_only_passes_password_and_local_totp_without_mailbox(monkeypat
             force,
             password=None,
             totp_provider=None,
+            skip_phone_verification=False,
         ):
+            assert skip_phone_verification is True
             calls.update(
                 email=email,
                 otp_provider=otp_provider,
@@ -271,13 +255,7 @@ def test_run_codex_only_passes_password_and_local_totp_without_mailbox(monkeypat
             )
             return {"ok": True, "status": "success", "file_path": "credential.json"}
 
-    monkeypatch.setenv("SMS_PROVIDER", "hero")
     monkeypatch.setattr(upstream_bridge, "_ensure_upstream_imports", lambda settings: FakeCodex())
-    monkeypatch.setattr(
-        upstream_bridge,
-        "install_hero_sms_patch",
-        lambda provider: SimpleNamespace(restore=lambda: restored.append(provider)),
-    )
     monkeypatch.setattr(upstream_bridge, "current_totp", lambda secret: "654321")
     project_root = Path(__file__).resolve().parents[1]
     settings = SimpleNamespace(project_root=project_root, data_dir=project_root / "data")
@@ -301,4 +279,3 @@ def test_run_codex_only_passes_password_and_local_totp_without_mailbox(monkeypat
         "password": "chatgpt-pass",
         "totp": "654321",
     }
-    assert restored == [FakeCodex.sms_provider]

@@ -94,7 +94,7 @@ def test_codex_manager_cools_down_403_proxy(tmp_path: Path) -> None:
     assert snap["http://127.0.0.1:31101"]["healthy"] is True
 
 
-def test_pipeline_circuit_breaker_on_no_balance_and_proxy_storm(tmp_path: Path) -> None:
+def test_only_proxy_storm_triggers_pipeline_circuit_breaker(tmp_path: Path) -> None:
     settings = SimpleNamespace(
         project_root=tmp_path,
         data_dir=tmp_path / "data",
@@ -104,16 +104,17 @@ def test_pipeline_circuit_breaker_on_no_balance_and_proxy_storm(tmp_path: Path) 
     store.import_text("password_totp", "cb@example.com----pass123----JBSWY3DPEHPK3PXP")
     mgr = CodexJobManager(settings, store)
 
-    # 1) NO_BALANCE immediately pauses running pipeline
+    # 需要手机验证的账号单独结束，不暂停其他账号。
     pipe1 = {"id": "p1", "status": "running", "retry_backoff_seconds": 10, "stop_requested": False}
     job1 = {"id": "j1", "email": "cb@example.com", "attempt": 1, "max_attempts": 1, "reauth": False, "stop_requested": False}
     mgr._handle_result_locked(
         job1,
-        {"error_type": "SmartSmsStop", "error": "[smart_sms:sms_no_balance] HeroSMS 余额不足"},
+        {"error_type": "PhoneVerificationRequired", "error": "phone_verification_required"},
         pipe1,
     )
-    assert pipe1["status"] == "paused"
-    assert "余额不足" in pipe1.get("circuit_breaker_reason", "")
+    assert pipe1["status"] == "running"
+    assert job1["failure_code"] == "phone_verification_required"
+    assert not job1["retryable"]
 
     # 2) 5 consecutive proxy errors pause running pipeline
     pipe2 = {"id": "p2", "status": "running", "retry_backoff_seconds": 10, "stop_requested": False}

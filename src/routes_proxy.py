@@ -43,7 +43,7 @@ def _write_env_proxy_pool(env_path: Path, new_val: str) -> None:
 def create_proxy_blueprint(
     *,
     settings: Any,
-    sms_config_store: Any,
+    login_config_store: Any,
     proxy_chain_manager: Any,
     sensitive_access_allowed: Callable[[], bool],
 ) -> Blueprint:
@@ -53,7 +53,7 @@ def create_proxy_blueprint(
     def probe_proxy_pool():
         if not sensitive_access_allowed():
             return jsonify({"ok": False, "error": "代理测活仅允许在已鉴权或本机 WebUI 执行"}), 403
-        cfg = sms_config_store.snapshot()
+        cfg = login_config_store.snapshot()
         raw = str(cfg.get("proxy_pool") or "").strip()
         proxies: list[str] = []
         if raw.startswith("["):
