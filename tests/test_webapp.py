@@ -1145,6 +1145,13 @@ def test_index_supports_login_and_credential_export_without_sms(workspace_path: 
     assert b'id="pipelineConcurrency"' in response.data
     assert b'id="pipelineConcurrencyHint"' in response.data
     assert b'id="pipelineAccountList"' in response.data
+    assert '<strong>本批执行清单</strong>' in html
+    assert 'id="pipelineEmailOtpNotice"' in html
+    assert '<th>邮箱验证</th>' in html
+    assert "$('#pipelineAccountList').addEventListener('submit'" in html
+    assert "$('#accounts').addEventListener('submit'" not in html
+    assert 'data-focus-otp="' in html
+    assert 'autocomplete="one-time-code"' in html
     assert b'id="excludeRiskyAccounts"' in response.data
     assert b'id="restoreExcludedAccounts"' in response.data
     assert b'max="10" value="3"' in response.data

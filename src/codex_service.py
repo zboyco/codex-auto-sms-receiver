@@ -1345,7 +1345,7 @@ class CodexJobManager:
                             active["email_otp_request_id"] = uuid.uuid4().hex
                             job.update(
                                 stage="等待邮箱验证码" if not active.get("otp_requested") else "邮箱验证未通过，请重新输入",
-                                message="请在账号清单中输入邮箱收到的 6 位验证码",
+                                message="请在「本批执行清单」中输入邮箱收到的 6 位验证码",
                             )
                             active["otp_requested"] = True
                     continue

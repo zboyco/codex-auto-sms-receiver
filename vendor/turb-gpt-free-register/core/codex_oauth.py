@@ -1394,7 +1394,7 @@ def _finish_totp_login(session: BrowserSession, state: str, email: str, otp_prov
             session.codex_after_totp = False
 
     if not callable(otp_provider):
-        raise RuntimeError("2FA 后需要邮箱验证码，请在账号清单中完成验证")
+        raise RuntimeError("2FA 后需要邮箱验证码，请在「本批执行清单」中完成验证")
     # 邮件已由本轮验证触发，输错时只重新取用户输入，不重走密码登录或另发邮件。
     for _ in range(3):
         logger.info("[Codex] 2FA 后等待邮箱验证码")

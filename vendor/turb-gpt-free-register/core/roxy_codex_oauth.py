@@ -1237,7 +1237,7 @@ def _finish_consent_workspace(
             if parsed.netloc != "auth.openai.com" or parsed.scheme != "https":
                 raise RuntimeError("邮箱验证页面地址异常，已停止登录")
             if not callable(otp_provider):
-                raise RuntimeError("2FA 后需要邮箱验证码，请在账号清单中完成验证")
+                raise RuntimeError("2FA 后需要邮箱验证码，请在「本批执行清单」中完成验证")
             if otp_attempts >= 3:
                 raise RuntimeError("邮箱验证码错误或已过期，已达到 3 次提交上限")
             otp_attempts += 1
