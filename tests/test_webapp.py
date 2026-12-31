@@ -1083,6 +1083,9 @@ def test_index_supports_login_and_credential_export_without_sms(workspace_path: 
         assert checked == ["sub2api"]
     assert "activeAccountFormatId='sub2api'" in html
     assert "/credential/download?confirmed=1&format=sub2api" in html
+    assert 'data-copy-account-credential="${esc(id)}"' in html
+    assert ">复制凭证</button>" in html
+    assert "toast('凭证已复制')" in html
     assert 'id="selectFilteredAccounts"' in html
     assert 'id="selectAllManageAccounts"' in html
     assert 'id="sellerPlanFilter"' in html
