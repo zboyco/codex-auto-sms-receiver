@@ -355,32 +355,8 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
             _restart_email_otp_flow("等待验证码超时，避免点击 resend 导致 500")
             continue
         used_codes.add(str(code))
-        logger.info("[Codex][Browser] 邮箱 OTP 收到：%s", code)
-        _clear_otp_inputs(driver)
-        _type_otp(driver, code)
-        logger.info("[Codex][Browser] 已填写邮箱 OTP")
-        human_delay("otp_input")
-        _install_email_otp_validate_hook(driver)
-        clicked = _click_if_present(driver, [
-            "button[type='submit']",
-            "//button[contains(., 'Continue')]",
-            "//button[contains(., '继续')]",
-            "//button[contains(., 'Verify')]",
-            "//button[contains(., '验证')]",
-        ], timeout=8)
-        if clicked:
-            logger.info("[Codex][Browser] 已提交邮箱 OTP，等待后续授权/手机号页面")
-        else:
-            logger.info("[Codex][Browser] 未找到显式提交按钮，继续等待页面状态")
-
-        outcome = _wait_after_email_otp_submit(driver, timeout=45)
-        logger.info("[Codex][Browser] 邮箱 OTP 提交后状态：%s", outcome)
-        if outcome == "accepted":
+        if _submit_browser_email_otp(driver, code):
             return
-        if str(outcome).startswith("deactivated:"):
-            error_code = str(outcome).split(":", 1)[1] or "account_deactivated"
-            raise AccountUnusableError(f"账号已废（{error_code}）", error_code=error_code)
-
         if otp_attempt >= max_otp_attempts:
             raise RuntimeError("Codex 邮箱验证码连续错误/过期，已达到最大重试次数")
 
@@ -391,6 +367,32 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
         )
         _restart_email_otp_flow("验证码错误/过期或页面未跳转，避免点击 resend 导致 500")
 
+
+def _submit_browser_email_otp(driver, code: str) -> bool:
+    """提交当前页的邮箱验证码，返回是否已离开验证页，不记录输入内容。"""
+    _clear_otp_inputs(driver)
+    _type_otp(driver, code)
+    logger.info("[Codex][Browser] 已填写邮箱 OTP")
+    human_delay("otp_input")
+    _install_email_otp_validate_hook(driver)
+    clicked = _click_if_present(driver, [
+        "button[type='submit']",
+        "//button[contains(., 'Continue')]",
+        "//button[contains(., '继续')]",
+        "//button[contains(., 'Verify')]",
+        "//button[contains(., '验证')]",
+    ], timeout=8)
+    if clicked:
+        logger.info("[Codex][Browser] 已提交邮箱 OTP，等待后续授权/手机号页面")
+    else:
+        logger.info("[Codex][Browser] 未找到显式提交按钮，继续等待页面状态")
+
+    outcome = _wait_after_email_otp_submit(driver, timeout=45)
+    logger.info("[Codex][Browser] 邮箱 OTP 提交后状态：%s", outcome)
+    if str(outcome).startswith("deactivated:"):
+        error_code = str(outcome).split(":", 1)[1] or "account_deactivated"
+        raise AccountUnusableError(f"账号已废（{error_code}）", error_code=error_code)
+    return outcome == "accepted"
 
 
 def _wait_for_fresh_email_otp(otp_provider, email: str, after_ts: float, used_codes: set[str] | None = None, timeout: int = 90) -> str:
@@ -547,8 +549,7 @@ def _wait_after_email_otp_submit(driver, timeout: int = 45) -> str:
             ))
             if invalid or errors or error_hit:
                 logger.warning(
-                    "[Codex][Browser] 邮箱 OTP 提交后检测到错误/仍需验证码：errors=%s invalid=%s url=%s",
-                    errors[:3],
+                    "[Codex][Browser] 邮箱 OTP 提交后检测到错误/仍需验证码：invalid=%s url=%s",
                     invalid,
                     url,
                 )
@@ -1215,9 +1216,12 @@ def _do_phone_verification_if_present(driver) -> None:
             pass
 
 
-def _finish_consent_workspace(driver, *, skip_phone_verification: bool = False) -> str:
-    """点击 Codex consent/workspace 页面里的继续/允许按钮，直到 callback。"""
+def _finish_consent_workspace(
+    driver, *, skip_phone_verification: bool = False, totp_email: str = "", otp_provider=None,
+) -> str:
+    """处理 TOTP 后可能追加的邮箱验证，再继续授权和工作区选择。"""
     end = time.time() + int(_roxy_cfg.ROXY_CODEX_CALLBACK_TIMEOUT)
+    otp_attempts = 0
     while time.time() < end:
         callback = _extract_callback_url_from_any_window(driver)
         if callback:
@@ -1228,6 +1232,23 @@ def _finish_consent_workspace(driver, *, skip_phone_verification: bool = False) 
             from core.codex_oauth import PhoneVerificationRequired
 
             raise PhoneVerificationRequired()
+        parsed = urlparse(current)
+        if totp_email and parsed.path.rstrip("/") == "/email-verification":
+            if parsed.netloc != "auth.openai.com" or parsed.scheme != "https":
+                raise RuntimeError("邮箱验证页面地址异常，已停止登录")
+            if not callable(otp_provider):
+                raise RuntimeError("2FA 后需要邮箱验证码，请在账号清单中完成验证")
+            if otp_attempts >= 3:
+                raise RuntimeError("邮箱验证码错误或已过期，已达到 3 次提交上限")
+            otp_attempts += 1
+            code = otp_provider(totp_email, after_ts=time.time())
+            # 等待手动输入期间页面可能过期或跳走，不得把验证码填到其他页面。
+            if driver.current_url != current:
+                raise RuntimeError("等待邮箱验证码期间页面已变化，请重新登录")
+            _submit_browser_email_otp(driver, code)
+            # 人工等待由任务总时限约束，授权跳转的短超时从提交后重新计算。
+            end = time.time() + int(_roxy_cfg.ROXY_CODEX_CALLBACK_TIMEOUT)
+            continue
         if phone_page:
             logger.info("[Codex][Browser] 授权阶段检测到手机号验证页 (%s)，转入接码流程", current[:120])
             _do_phone_verification_if_present(driver)
@@ -1313,7 +1334,7 @@ def _run_roxy_codex_oauth_once(
         return proto._codex_result(status="skipped", message="ENABLE_CODEX_AUTO=False")
     if not email:
         return proto._codex_result(status="skipped", message="email 为空")
-    if otp_provider is None:
+    if otp_provider is None and not (password and callable(totp_provider)):
         otp_provider = wait_for_otp
 
     client = None if reuse_existing_profile else RoxyBrowserClient()
@@ -1363,7 +1384,11 @@ def _run_roxy_codex_oauth_once(
         human_delay("api")
         if not skip_phone_verification:
             _do_phone_verification_if_present(driver)
-        callback_url = _finish_consent_workspace(driver, skip_phone_verification=skip_phone_verification)
+        callback_url = _finish_consent_workspace(
+            driver, skip_phone_verification=skip_phone_verification,
+            totp_email=email if skip_phone_verification and password and callable(totp_provider) else "",
+            otp_provider=otp_provider,
+        )
         code = proto._extract_code(callback_url, state)
         logger.info("[Codex][Browser] 已捕获 callback code：%s...", code[:24])
 

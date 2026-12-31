@@ -826,3 +826,117 @@ def test_startup_stall_only_terminates_idle_workers(tmp_path: Path):
     )
     assert finished["counts"]["success"] == 1
     assert finished["counts"]["failed"] == 1
+
+
+def _offline_totp_worker(settings, task_queue, result_queue, otp_receiver):
+    """保留真实进程与消息通道，只替换上游网络登录。"""
+    from src import codex_worker
+
+    def login(settings, mailbox, *, reauth, manual_email_otp):
+        """两个账号接受不同的模拟码，错误时在同一进程中再次等待。"""
+        email = mailbox["email"]
+        expected = "027491" if email.startswith("one@") else "160873"
+        for _ in range(3):
+            if manual_email_otp(email, after_ts=time.time()) == expected:
+                return {"status": "success", "ok": True}
+        return {"status": "failed", "ok": False}
+
+    codex_worker.run_codex_only = login
+    worker_main(settings, task_queue, result_queue, otp_receiver)
+
+
+@pytest.fixture
+def otp_pipeline(tmp_path, monkeypatch):
+    """在临时目录启动带控制台认证的离线登录服务，测试后关闭子进程。"""
+    from src import codex_worker
+    from src.webapp import create_app
+
+    monkeypatch.setattr(codex_worker, "worker_main", _offline_totp_worker)
+    monkeypatch.setenv("WEBUI_AUTH_CODE", "test-console")
+    settings = _settings(tmp_path)
+    settings.project_root = tmp_path
+    settings.host = "127.0.0.1"
+    settings.browser_executable = None
+    app = create_app(settings)
+    manager = app.extensions["codex_manager"]
+    manager.availability = lambda: {"available": True, "reason": ""}
+    manager.mailbox_store.import_text("password_totp", "\n".join(
+        f"{name}@example.com----test-only----JBSWY3DPEHPK3PXP" for name in ("one", "two")
+    ))
+    try:
+        yield app.test_client(), manager
+    finally:
+        # 超时的任务先标记结束，调度线程再回收进程。等回收完成后再释放共享队列。
+        for thread in manager._pipeline_threads.values():
+            thread.join(timeout=4)
+        for _ in manager._workers:
+            manager._task_queue.put(None)
+        for worker in manager._workers:
+            worker.join(timeout=3)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=3)
+        for sender in manager._otp_senders.values():
+            sender.close()
+
+
+def test_email_otp_is_bound_to_one_job_and_one_request(otp_pipeline, tmp_path):
+    """并发时拒绝串号、重复和过期输入，轮询可拿到新请求，状态文件和日志不含验证码。"""
+    client, manager = otp_pipeline
+    manager.start_batch(["one@example.com", "two@example.com"], concurrency=2)
+    _wait_for(lambda: sum(bool(job.get("email_otp_request_id")) for job in manager.list_jobs()) == 2)
+    url = "/api/codex-jobs/{}/email-otp"
+    assert client.post(url.format("unknown"), json={}).status_code == 401
+    client.post("/login", json={"password": "test-console"})
+    before = client.get("/api/overview")
+    jobs = {a["email"]: a["recent_task"] for a in before.get_json()["accounts"]}
+    one, two = jobs["one@example.com"], jobs["two@example.com"]
+    path = url.format(one["id"])
+    request_id = one["email_otp_request_id"]
+    payload = {"request_id": request_id, "code": "027491"}
+    assert client.post(url.format(two["id"]), json=payload).status_code == 409
+    for invalid in ["12345", "1234567", "１２３４５６", "abc123", 123456, None]:
+        assert client.post(path, json=dict(payload, code=invalid)).status_code == 400
+    assert client.post(path, json=dict(payload, code="931058")).status_code == 202
+    _wait_for(lambda: manager.latest_job_for_email(one["email"]).get("email_otp_request_id") not in ("", None, request_id))
+    after = client.get("/api/status", headers={"If-None-Match": before.headers["ETag"]})
+    assert after.status_code == 200
+    updated = next(j for j in after.get_json()["active_jobs"] if j["id"] == one["id"])
+    assert "重新输入" in updated["stage"]
+    assert client.post(path, json=payload).status_code == 409
+    payload["request_id"] = updated["email_otp_request_id"]
+    assert client.post(path, json=payload).status_code == 202
+    assert client.post(path, json=payload).status_code == 409
+    _wait_for(lambda: manager.latest_job_for_email(one["email"])["status"] == "success")
+    assert manager.latest_job_for_email(two["email"])["email_otp_request_id"] == two["email_otp_request_id"]
+    assert client.post(url.format(two["id"]), json={
+        "request_id": two["email_otp_request_id"], "code": "160873",
+    }).status_code == 202
+    _wait_for(lambda: not manager.pipeline_overview()["active"])
+    assert manager.pipeline_overview()["counts"]["success"] == 2
+    state = (tmp_path / "data" / "pipeline-state.json").read_text()
+    assert "email_otp_request_id" not in state
+    logs = "".join(path.read_text() for path in (tmp_path / "logs").glob("*.log"))
+    public = client.get("/api/overview").get_data(as_text=True)
+    for code in ("027491", "160873", "931058"):
+        assert code not in state + logs + public
+
+
+@pytest.mark.parametrize("stop", ["job", "pipeline", "timeout"])
+def test_waiting_otp_request_expires_on_stop_or_timeout(otp_pipeline, stop):
+    """等待输入也受停止操作和任务总时限约束。"""
+    _, manager = otp_pipeline
+    if stop == "timeout":
+        manager._attempt_timeout_seconds = lambda: 2
+    pipeline = manager.start_batch(["one@example.com"], retry_limit=1)
+    request_id = _wait_for(lambda: manager.list_jobs()[0].get("email_otp_request_id"))
+    job_id = manager.list_jobs()[0]["id"]
+    if stop == "job":
+        assert manager.stop(job_id)
+    if stop == "pipeline":
+        assert manager.stop_pipeline(pipeline["id"])
+    _wait_for(lambda: not manager.pipeline_overview()["active"])
+    assert not manager.submit_email_otp(job_id, request_id, "027491")
+    assert manager.list_jobs()[0]["status"] == ("failed" if stop == "timeout" else "stopped")
+    if stop == "timeout":
+        assert manager.list_jobs()[0]["failure_code"] == "manual_email_otp_timeout"

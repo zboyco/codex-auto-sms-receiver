@@ -170,6 +170,7 @@ def create_app(
             "email",
             "status",
             "stage",
+            "email_otp_request_id",
             "attempt",
             "max_attempts",
             "failure_code",
@@ -493,6 +494,7 @@ def create_app(
                 str(j.get("id") or ""),
                 str(j.get("status") or ""),
                 str(j.get("stage") or ""),
+                str(j.get("email_otp_request_id") or ""),
                 str(j.get("updated_at") or ""),
                 int(j.get("attempt") or 0),
                 str(j.get("message") or ""),
@@ -2422,6 +2424,23 @@ def create_app(
         except Exception as exc:
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 400
         return jsonify({"ok": True, "job": job}), 202
+
+    @app.post("/api/codex-jobs/<job_id>/email-otp")
+    def submit_codex_email_otp(job_id: str):
+        """向等待中的登录任务递交邮箱验证码，不回显验证码或登录会话。"""
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get("request_id"), str):
+            return jsonify({"ok": False, "error": "缺少邮箱验证请求标识"}), 400
+        code = data.get("code")
+        if not isinstance(code, str):
+            return jsonify({"ok": False, "error": "请输入 6 位数字邮箱验证码"}), 400
+        try:
+            accepted = codex_manager.submit_email_otp(job_id, data["request_id"], code.strip())
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        if not accepted:
+            return jsonify({"ok": False, "error": "本次邮箱验证已提交或已失效，请查看最新任务状态"}), 409
+        return jsonify({"ok": True}), 202
 
     @app.post("/api/codex-jobs/<job_id>/stop")
     def stop_codex_job(job_id: str):

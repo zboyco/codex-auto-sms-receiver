@@ -63,6 +63,10 @@ class InvalidEmailOtpError(RuntimeError):
     """The current auth session rejected the submitted email OTP."""
 
 
+class EmailVerificationRequired(Exception):
+    """授权跳转要求先验证邮箱，不能按普通跳转失败回退到工作区选择。"""
+
+
 def _with_net_retry(label: str, fn):
     """
     对临时性网络错误（TLS/代理/超时/重置）做重试包装。
@@ -817,12 +821,8 @@ class PhoneVerificationRequired(Exception):
         super().__init__("phone_verification_required: 登录需要手机验证，请在官方页面完成验证后重试")
 
 
-def _requires_phone(payload: dict | None) -> bool:
-    """同时识别明确的手机验证步骤和授权服务器返回的跳转地址。"""
-    if not isinstance(payload, dict):
-        return False
-    if _flow_page_type(payload) in {"add_phone", "phone_verification", "phone_otp", "phone_otp_verification"}:
-        return True
+def _auth_step_paths(payload: dict):
+    """提取授权步骤的实际路径，兼容 external_url 和嵌套响应。"""
     for container in (payload, payload.get("data")):
         if not isinstance(container, dict):
             continue
@@ -833,10 +833,32 @@ def _requires_phone(payload: dict | None) -> bool:
         for url in urls:
             if not isinstance(url, str):
                 continue
-            path = urlparse(url).path.rstrip("/").lower()
-            if path.endswith(("/add-phone", "/phone-verification")):
-                return True
-    return False
+            yield urlparse(url).path.rstrip("/").lower()
+
+
+def _requires_phone(payload: dict | None) -> bool:
+    """同时识别明确的手机验证步骤和授权服务器返回的跳转地址。"""
+    if not isinstance(payload, dict):
+        return False
+    if _flow_page_type(payload) in {"add_phone", "phone_verification", "phone_otp", "phone_otp_verification"}:
+        return True
+    return any(path.endswith(("/add-phone", "/phone-verification")) for path in _auth_step_paths(payload))
+
+
+def _requires_email_otp(payload: dict | None) -> bool:
+    """仅识别当前邮箱验证步骤，忽略其他页面查询参数中的返回地址。"""
+    if not isinstance(payload, dict):
+        return False
+    for container in (payload, payload.get("data")):
+        if not isinstance(container, dict):
+            continue
+        page = container.get("page")
+        kind = page.get("type") if isinstance(page, dict) else None
+        if _normalize_flow_page_type(kind or container.get("page_type")) in {
+            "email_verification", "email_otp_verification", "email_otp",
+        }:
+            return True
+    return any(path.endswith(("/email-verification", "/email-otp")) for path in _auth_step_paths(payload))
 
 
 def _is_login_password_flow(payload: dict | None) -> bool:
@@ -1077,21 +1099,22 @@ def _submit_email_otp(session: BrowserSession, code: str) -> dict:
         error_code = _extract_error_code(resp)
         if error_code in ("account_deactivated", "account_deleted", "account_banned"):
             raise AccountUnusableError(
-                f"[Codex] 账号已废（{error_code}）status={resp.status_code}: {(resp.text or '')[:200]}",
+                f"[Codex] 账号已废（{error_code}）status={resp.status_code}",
                 error_code=error_code,
             )
         body_error_code = detect_account_unusable_response_body(resp.text or "")
         if body_error_code:
             raise AccountUnusableError(
-                f"[Codex] 账号已废（{body_error_code}）status={resp.status_code}: {(resp.text or '')[:200]}",
+                f"[Codex] 账号已废（{body_error_code}）status={resp.status_code}",
                 error_code=body_error_code,
             )
-        if error_code == "wrong_email_otp_code" or "Wrong code" in (resp.text or ""):
+        # 响应正文可能含有用户提交的验证码，异常会转入任务日志和状态。
+        if error_code in ("wrong_email_otp_code", "incorrect_code", "invalid_otp") or "Wrong code" in (resp.text or ""):
             raise InvalidEmailOtpError(
-                f"[Codex] 邮箱 OTP 验证失败 status={resp.status_code}: {(resp.text or '')[:300]}"
+                f"[Codex] 邮箱验证码错误或已过期 status={resp.status_code}"
             )
         raise RuntimeError(
-            f"[Codex] 邮箱 OTP 验证失败 status={resp.status_code}: {(resp.text or '')[:300]}"
+            f"[Codex] 邮箱 OTP 验证失败 status={resp.status_code}"
         )
     logger.info("[Codex] 邮箱 OTP 验证通过")
     return _resp_json(resp)
@@ -1244,6 +1267,12 @@ def _get_workspace_id(session: BrowserSession) -> str:
         raise RuntimeError("[Codex] 找不到 oai-client-auth-session cookie，无法取 workspace_id")
     workspaces = payload.get("workspaces") or []
     if not workspaces:
+        # 部分 MFA 响应只更新会话，没有返回下一页。缺少工作区本身不能证明需要邮箱验证。
+        mode = str(payload.get("email_verification_mode") or "").strip().lower()
+        if (getattr(session, "codex_after_totp", False)
+                and mode not in {"", "none", "disabled", "false", "off"}
+                and "passwordless_otp_from_password_redirect" in payload):
+            raise EmailVerificationRequired()
         raise RuntimeError(f"[Codex] cookie 里无 workspaces 字段: keys={list(payload.keys())}")
     wid = workspaces[0].get("id")
     if not wid:
@@ -1304,6 +1333,8 @@ def _select_workspace_and_get_callback(session: BrowserSession, state: str) -> s
     data = _resp_json(resp)
     if getattr(session, "codex_login_only", False) and _requires_phone(data):
         raise PhoneVerificationRequired()
+    if getattr(session, "codex_after_totp", False) and _requires_email_otp(data):
+        raise EmailVerificationRequired()
     next_url = None
     for key in ("redirect_url", "continue_url", "url", "next", "location"):
         v = data.get(key)
@@ -1332,6 +1363,8 @@ def _follow_until_callback(session: BrowserSession, url: str, state: str) -> str
     for hop in range(_MAX_REDIRECTS):
         if getattr(session, "codex_login_only", False) and _requires_phone({"url": url}):
             raise PhoneVerificationRequired()
+        if getattr(session, "codex_after_totp", False) and _requires_email_otp({"url": url}):
+            raise EmailVerificationRequired()
         if _is_redirect_uri(url):
             return url
         headers = session.get_auth_navigate_headers(referer="https://auth.openai.com/")
@@ -1347,6 +1380,36 @@ def _follow_until_callback(session: BrowserSession, url: str, state: str) -> str
             return loc
         url = loc if loc.startswith("http") else ("https://auth.openai.com" + loc)
     raise RuntimeError(f"[Codex] 跟随 callback 超过 {_MAX_REDIRECTS} 跳")
+
+
+def _finish_totp_login(session: BrowserSession, state: str, email: str, otp_provider, after_ts: float) -> str:
+    """沿用本次 TOTP 会话，仅在服务端追加邮箱验证时暂停授权。"""
+    if not _requires_email_otp(getattr(session, "codex_auth_next_payload", None)):
+        session.codex_after_totp = True
+        try:
+            return _select_workspace_and_get_callback(session, state)
+        except EmailVerificationRequired:
+            pass
+        finally:
+            session.codex_after_totp = False
+
+    if not callable(otp_provider):
+        raise RuntimeError("2FA 后需要邮箱验证码，请在账号清单中完成验证")
+    # 邮件已由本轮验证触发，输错时只重新取用户输入，不重走密码登录或另发邮件。
+    for _ in range(3):
+        logger.info("[Codex] 2FA 后等待邮箱验证码")
+        code = otp_provider(email, after_ts=after_ts)
+        try:
+            payload = _submit_email_otp(session, code)
+        except InvalidEmailOtpError:
+            continue
+        if _requires_phone(payload):
+            raise PhoneVerificationRequired()
+        if _requires_email_otp(payload):
+            continue
+        session.codex_auth_next_payload = payload
+        return _select_workspace_and_get_callback(session, state)
+    raise InvalidEmailOtpError("邮箱验证码错误或已过期，已达到 3 次提交上限")
 
 
 # ============================================================
@@ -1734,6 +1797,7 @@ def run_codex_oauth(
             if not factor_id:
                 raise RuntimeError("[Codex] 密码验证成功，但登录会话没有返回 TOTP factor id")
             totp_code = str(totp_provider() or "").strip()
+            otp_after_ts = time.time()
             mfa_payload = _submit_mfa_totp(session, totp_code, factor_id)
             next_page_type = _flow_page_type(mfa_payload)
             auth_next_payload = mfa_payload
@@ -1826,7 +1890,10 @@ def run_codex_oauth(
             # 授权响应可能带有下一步 URL 与会话信息，存在 session 上
             # 供后续步骤读取；不改动这两个函数的签名，保持旧调用方式可用。
             session.codex_auth_next_payload = auth_next_payload
-        callback_url = _select_workspace_and_get_callback(session, state)
+        if password_totp_login and skip_phone_verification:
+            callback_url = _finish_totp_login(session, state, email, otp_provider, otp_after_ts)
+        else:
+            callback_url = _select_workspace_and_get_callback(session, state)
         code = _extract_code(callback_url, state)
         logger.info(f"[Codex] 已拿到 authorization code：{code[:24]}...")
 

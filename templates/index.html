@@ -87,6 +87,10 @@
     table tbody tr{transition:background .15s ease}
     table tbody tr:hover{background:rgba(53,200,155,.065)}
     .badge.cloak{color:#a5f3fc;border-color:#155e75;background:#083344}
+    .account-email-otp{display:flex;align-items:center;gap:6px;margin:0 0 9px;white-space:nowrap}
+    .account-email-otp input[type=text]{width:116px;min-width:0;padding:7px 9px;border-color:var(--accent);font-size:13px;font-variant-numeric:tabular-nums}
+    .account-email-otp button{padding:8px 11px;font-size:12px}
+    .quick-filter-pill.email-otp-jump{color:var(--accent);border-color:currentColor}
     .account-log-dialog{width:min(860px,94vw)}
     .account-log-pre{margin:0;max-height:58vh;overflow:auto;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:#06101c;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.55;color:#cbd5e1;white-space:pre-wrap;word-break:break-all}
     .account-log-line{display:block;padding:1px 4px;border-radius:4px}
@@ -162,6 +166,8 @@
       .account-table .account-time-cell::before{margin-bottom:0;font-size:10px}
       .account-table .account-action-cell{grid-column:1/3;grid-row:5;align-self:stretch;padding-top:9px;margin-top:2px;border-top:1px solid var(--line)}
       .account-table .account-action-cell::before{display:none}
+      .account-email-otp input[type=text]{flex:1}
+      .account-email-otp button{min-height:38px}
       .account-meta{flex-wrap:wrap;max-width:100%;gap:5px}
       .account-actions{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;width:100%;white-space:normal}
       .account-actions button,.account-actions .url-jump{width:100%;min-width:0;min-height:36px;padding:6px 8px;font-size:12px;text-align:center}
@@ -1316,6 +1322,51 @@ function accountSelectionSummary(rows){const sources=new Set(rows.map(account=>a
 function formatDurationSeconds(seconds){seconds=Math.max(0,Math.floor(Number(seconds)||0));if(seconds<60)return `${seconds}秒`;const minutes=Math.floor(seconds/60),remain=seconds%60;if(minutes<60)return `${minutes}分${remain?remain+'秒':''}`;const hours=Math.floor(minutes/60);return `${hours}小时${minutes%60?minutes%60+'分':''}`}
 function taskElapsed(task){const started=new Date(task&&task.attempt_started_at||task&&task.started_at||task&&task.created_at||'').getTime();return Number.isFinite(started)?Math.max(0,(Date.now()-started)/1000):0}
 function taskProgressText(task,status){if(status==='running'){const elapsed=taskElapsed(task),deadline=new Date(task&&task.attempt_deadline_at||'').getTime(),suffix=Number.isFinite(deadline)?` · 最长还可运行 ${formatDurationSeconds(Math.max(0,(deadline-Date.now())/1000))}`:'';return `本轮已运行 ${formatDurationSeconds(elapsed)}${suffix}`}if(status==='retry_wait'){const retryAt=new Date(task&&task.next_retry_at||'').getTime();return Number.isFinite(retryAt)&&retryAt>Date.now()?`${formatDurationSeconds((retryAt-Date.now())/1000)}后可重试`:'等待空闲执行槽位'}if(status==='queued')return '排队等待空闲执行槽位';return ''}
+// 请求标识只在当前任务等待输入时有效，旧页面不能向新一轮验证提交。
+function emailOtpRequest(account){
+  const task=account.recent_task;
+  return task&&task.status==='running'&&task.email_otp_request_id||'';
+}
+// 只为当前账号生成邮箱验证码表单，保留以 0 开头的验证码。
+function emailOtpForm(account){
+  const requestId=emailOtpRequest(account);
+  if(!requestId)return '';
+  return `<form class="account-email-otp" data-email-otp="${esc(requestId)}" data-job="${esc(account.recent_task.id)}">
+    <input type="text" autocomplete="one-time-code" inputmode="numeric" required maxlength="6" pattern="[0-9]{6}" placeholder="邮箱验证码" title="请输入 6 位数字邮箱验证码" aria-label="${esc(account.email)} 的邮箱验证码">
+    <button type="submit" class="primary">提交验证码</button>
+  </form>`;
+}
+// 提交期间禁用重复操作，成功和失效后均同步最新的验证请求。
+$('#accounts').addEventListener('submit',async event=>{
+  const form=event.target.closest('form[data-email-otp]');
+  if(!form)return;
+  event.preventDefault();
+  const input=form.querySelector('input'),button=form.querySelector('button');
+  if(button.disabled)return;
+  input.disabled=button.disabled=true;
+  try{
+    await api(`/api/codex-jobs/${encodeURIComponent(form.dataset.job)}/email-otp`,{
+      method:'POST',body:JSON.stringify({request_id:form.dataset.emailOtp,code:input.value})
+    });
+    input.value='';
+    button.textContent='已提交';
+    toast('邮箱验证码已提交，正在验证');
+  }catch(error){
+    input.disabled=button.disabled=false;
+    toast(error.message);
+  }
+  await refresh(true);
+});
+// 分页或筛选隐藏等待中的账号时，提供直接定位入口。
+function focusEmailOtp(){
+  $('#accountSearch').value='';
+  $('#accountFilter').value='all';
+  const index=filteredAccounts().findIndex(emailOtpRequest);
+  accountPage=accountPageSize>0&&index>=0?Math.floor(index/accountPageSize)+1:1;
+  renderAccounts();
+  const input=$('#accounts .account-email-otp input');
+  if(input){input.scrollIntoView({block:'center'});input.focus()}
+}
 function renderAccounts(rows=accountRows,available=accountsAvailable){
   accountRows=Array.isArray(rows)?rows:[];accountsAvailable=!!available;syncDefaultSelection();
   const query=$('#accountSearch').value.trim().toLowerCase(),filter=$('#accountFilter').value;
@@ -1325,7 +1376,15 @@ function renderAccounts(rows=accountRows,available=accountsAvailable){
   $('#accountSelectedCount').textContent=`管理已选 ${managed.length} 个`;
   $('#accountSelectionSummary').textContent=managed.length?`${accountSelectionSummary(managed)} · 按住 Shift 可连续选择`:'勾选一个起点，再按住 Shift 勾选终点可连续选择。';
   $('#selectFilteredAccounts').disabled=!filtered.length;$('#selectFilteredAccounts').textContent=`选择筛选结果 (${filtered.length})`;$('#selectAllManageAccounts').disabled=!accountRows.length;$('#selectAllManageAccounts').textContent=`选择全部账号 (${accountRows.length})`;
-  $('#accountBulkBar').hidden=!managed.length;renderQuickFilterPills();renderPipeline(pipelineState);if(currentView==='results')renderCredentials(artifactCredentials);
+  $('#accountBulkBar').hidden=!managed.length;renderQuickFilterPills();
+  const waiting=accountRows.filter(emailOtpRequest).length;
+  if(waiting){
+    const jump=document.createElement('button');
+    jump.type='button';jump.className='quick-filter-pill email-otp-jump';
+    jump.textContent=`待填邮箱验证码 (${waiting})`;jump.onclick=focusEmailOtp;
+    $('#accountQuickPills').prepend(jump);
+  }
+  renderPipeline(pipelineState);if(currentView==='results')renderCredentials(artifactCredentials);
   if(!filtered.length){$('#accountsPager').hidden=true;e.innerHTML=accountRows.length?'<div class="empty">没有匹配当前搜索或筛选条件的账号</div>':'<div class="account-empty-state"><span class="account-empty-icon">＋</span><strong>还没有导入账号</strong><p>先导入已有账号的登录素材，系统才能批量完成验证和 OAuth。</p><button type="button" class="primary" data-guide-action="import">立即导入账号</button></div>';return}
   const totalPages=accountPageSize>0?Math.max(1,Math.ceil(filtered.length/accountPageSize)):1;
   if(accountPage>totalPages)accountPage=totalPages;
@@ -1335,9 +1394,12 @@ function renderAccounts(rows=accountRows,available=accountsAvailable){
   const pager=$('#accountsPager');
   if(filtered.length>50){pager.hidden=false;pager.innerHTML=`<span>第 ${accountPage} / ${totalPages} 页 · 显示 ${pageStart+1}–${pageStart+visibleRows.length} / 共 ${filtered.length} 个账号</span><div class="account-pager-controls"><label>每页 <select id="accountPageSizeSelect"><option value="50" ${accountPageSize===50?'selected':''}>50</option><option value="100" ${accountPageSize===100?'selected':''}>100</option><option value="200" ${accountPageSize===200?'selected':''}>200</option><option value="0" ${accountPageSize===0?'selected':''}>全部</option></select></label><button type="button" id="accountPrevPage" ${accountPage<=1?'disabled':''}>上一页</button><button type="button" id="accountNextPage" ${accountPage>=totalPages?'disabled':''}>下一页</button></div>`}else{pager.hidden=true;pager.innerHTML=''}
   const sourceNames={outlook:'Outlook / Graph',generic_api:'iCloud / 取码 API',code_url:'验证码 URL',password_totp:'密码 + TOTP 2FA'};
+  // 自动轮询会更新耗时并重绘行，复用同一次请求的表单以保留正在输入的内容和焦点。
+  const forms=new Map(Array.from(e.querySelectorAll('form[data-email-otp]'),form=>[form.dataset.emailOtp,form]));
+  const focused=document.activeElement;
   const buildRow=(account)=>{
     const id=String(account.id),managedRow=managedAccountIds.has(id),pipelineSelected=selectedAccountIds.has(id),credential=accountHasCredential(account),rawStatus=String(account.codex_status||'').toLowerCase(),isActive=accountIsActive(account),status=(credential&&!isActive&&rawStatus==='failed')?'success':(rawStatus||(credential?'success':'pending')),recent=account.recent_task||{},progressText=isActive?taskProgressText(recent,status):'',expiryTone=credentialIsExpired(account)?'bad':credentialIsExpiring(account)?'warn':'',retryLabel=accountIsFailed(account)?'加入重试':'加入本批';
-    const failCode=String(recent.failure_code||'').toLowerCase(),rawMsg=String(account.codex_message||'').trim(),cooldownSec=Number(accountCooldownMap[id]||0);
+    const failCode=String(recent.failure_code||'').toLowerCase(),rawMsg=String(emailOtpRequest(account)&&recent.message||account.codex_message||'').trim(),cooldownSec=Number(accountCooldownMap[id]||0);
     const isSucceeded=status==='success'||(credential&&status!=='pending'&&!isActive&&!accountIsFailed(account));
     let statusMsgHtml='';
     if(isSucceeded){
@@ -1352,8 +1414,8 @@ function renderAccounts(rows=accountRows,available=accountsAvailable){
       }
       statusMsgHtml=`<div class="account-status-message">${esc(rawMsg||(!account.otp_ready?'需要先补全登录素材':status==='pending'?'等待加入批量处理':'暂无任务说明'))}</div>${nextStep}`;
     }
-    const sig=[managedRow?1:0,pipelineSelected?1:0,status,recent.stage||'',progressText,rawMsg,credential?1:0,expiryTone,recent.force_driver||'',Math.ceil(cooldownSec/60),account.updated_at||''].join('|');
-    const cells=`<td class="select-cell" data-label="管理选择"><input type="checkbox" data-account-manage="${esc(id)}" aria-label="管理选择 ${esc(account.email)}" ${managedRow?'checked':''}></td><td class="account-main-cell" data-label="账号"><div class="account-email-line"><div class="account-email account-email-link" data-account-latest-log="${esc(id)}" title="点击查看 ${esc(account.email)} 的单独日志">${esc(account.email)}</div><button type="button" class="email-copy-button" data-copy-email="${esc(account.email)}" aria-label="复制邮箱 ${esc(account.email)}">复制</button></div><div class="account-meta"><span class="badge">${esc(sourceNames[account.source]||account.source||'已导入')}</span><span class="badge ${account.otp_ready?'good':'bad'}">${account.otp_ready?'登录素材就绪':'登录素材未就绪'}</span>${recent.force_driver==='cloak'?'<span class="badge cloak">Cloak 兜底</span>':''}${credential?'<span class="badge purple">凭证可导出</span>':''}${expiryTone?`<span class="badge ${expiryTone}">${credentialIsExpired(account)?'凭证已过期':'凭证即将到期'}</span>`:''}${pipelineSelected?'<span class="badge warn">已加入本批</span>':''}</div></td><td class="muted account-import-time-cell" data-label="导入时间">${esc(formatTime(account.imported_at||account.created_at))}</td><td class="account-state-cell" data-label="最近任务"><span class="status ${esc(status)}"><span class="dot"></span>${esc(labels[status]||status||'待处理')}</span>${recent.stage?`<div class="account-task-stage">${esc(stageLabel(recent.stage))}${progressText?` · ${esc(progressText)}`:''}</div>`:''}${statusMsgHtml}</td><td class="muted account-time-cell" data-label="最近更新">${esc(formatTime(account.updated_at))}</td><td class="account-action-cell" data-label="管理 / 本批"><div class="account-actions">${accountIsRunnable(account)?`<button data-pipeline-toggle="${esc(id)}" class="${pipelineSelected?'batch-on':''}">${pipelineSelected?'移出本批':retryLabel}</button>`:''}<button data-account-material="${esc(id)}">查看素材</button><button type="button" data-account-latest-log="${esc(id)}">日志</button>${['generic_api','code_url'].includes(String(account.source||''))?`<button type="button" class="url-jump" data-account-url="${esc(id)}">打开 URL</button>`:''}${credential?`<button data-account-credential="${esc(id)}" title="直接下载 Sub2API JSON，含完整 OAuth 凭证">导出凭证</button>`:''}<button class="quiet-danger" data-delete="${esc(id)}">删除</button></div></td>`;
+    const sig=[managedRow?1:0,pipelineSelected?1:0,status,recent.stage||'',emailOtpRequest(account),progressText,rawMsg,credential?1:0,expiryTone,recent.force_driver||'',Math.ceil(cooldownSec/60),account.updated_at||''].join('|');
+    const cells=`<td class="select-cell" data-label="管理选择"><input type="checkbox" data-account-manage="${esc(id)}" aria-label="管理选择 ${esc(account.email)}" ${managedRow?'checked':''}></td><td class="account-main-cell" data-label="账号"><div class="account-email-line"><div class="account-email account-email-link" data-account-latest-log="${esc(id)}" title="点击查看 ${esc(account.email)} 的单独日志">${esc(account.email)}</div><button type="button" class="email-copy-button" data-copy-email="${esc(account.email)}" aria-label="复制邮箱 ${esc(account.email)}">复制</button></div><div class="account-meta"><span class="badge">${esc(sourceNames[account.source]||account.source||'已导入')}</span><span class="badge ${account.otp_ready?'good':'bad'}">${account.otp_ready?'登录素材就绪':'登录素材未就绪'}</span>${recent.force_driver==='cloak'?'<span class="badge cloak">Cloak 兜底</span>':''}${credential?'<span class="badge purple">凭证可导出</span>':''}${expiryTone?`<span class="badge ${expiryTone}">${credentialIsExpired(account)?'凭证已过期':'凭证即将到期'}</span>`:''}${pipelineSelected?'<span class="badge warn">已加入本批</span>':''}</div></td><td class="muted account-import-time-cell" data-label="导入时间">${esc(formatTime(account.imported_at||account.created_at))}</td><td class="account-state-cell" data-label="最近任务"><span class="status ${esc(status)}"><span class="dot"></span>${esc(labels[status]||status||'待处理')}</span>${recent.stage?`<div class="account-task-stage">${esc(stageLabel(recent.stage))}${progressText?` · ${esc(progressText)}`:''}</div>`:''}${statusMsgHtml}</td><td class="muted account-time-cell" data-label="最近更新">${esc(formatTime(account.updated_at))}</td><td class="account-action-cell" data-label="管理 / 本批">${emailOtpForm(account)}<div class="account-actions">${accountIsRunnable(account)?`<button data-pipeline-toggle="${esc(id)}" class="${pipelineSelected?'batch-on':''}">${pipelineSelected?'移出本批':retryLabel}</button>`:''}<button data-account-material="${esc(id)}">查看素材</button><button type="button" data-account-latest-log="${esc(id)}">日志</button>${['generic_api','code_url'].includes(String(account.source||''))?`<button type="button" class="url-jump" data-account-url="${esc(id)}">打开 URL</button>`:''}${credential?`<button data-account-credential="${esc(id)}" title="直接下载 Sub2API JSON，含完整 OAuth 凭证">导出凭证</button>`:''}<button class="quiet-danger" data-delete="${esc(id)}">删除</button></div></td>`;
     return {id,managedRow,sig,cells};
   };
   const existingTbody=e.querySelector('tbody');
@@ -1370,6 +1432,14 @@ function renderAccounts(rows=accountRows,available=accountsAvailable){
     });
   }else{
     e.innerHTML=`<div class="table-scroll"><table class="account-table"><thead><tr><th class="select-col"><input id="selectVisibleAccounts" type="checkbox" aria-label="管理选择当前筛选的所有账号"></th><th>账号</th><th>导入时间</th><th>最近任务</th><th>最近更新</th><th>管理 / 本批</th></tr></thead><tbody>${visibleRows.map(acc=>{const b=buildRow(acc);return `<tr data-account-row-id="${esc(b.id)}" data-row-sig="${esc(b.sig)}" class="${b.managedRow?'account-row-selected':''}">${b.cells}</tr>`}).join('')}</tbody></table></div>`;
+  }
+  if(forms.size){
+    e.querySelectorAll('form[data-email-otp]').forEach(form=>{
+      const previous=forms.get(form.dataset.emailOtp);
+      if(!previous||previous===form)return;
+      form.replaceWith(previous);
+      if(previous.contains(focused))focused.focus({preventScroll:true});
+    });
   }
   const selectAll=$('#selectVisibleAccounts');selectAll.checked=!!filtered.length&&selectedVisible.length===filtered.length;selectAll.indeterminate=selectedVisible.length>0&&selectedVisible.length<filtered.length;selectAll.disabled=!filtered.length;
 }
@@ -1685,7 +1755,7 @@ document.addEventListener('click',async e=>{const del=e.target.closest('[data-de
   loadProxyChain();
   function checkPipelineCompletionHook(){const p=pipelineState;const active=!!(p&&p.active);if(lastObservedPipelineActive&&!active&&p&&p.id&&p.id!==lastFinishedPipelineId){lastFinishedPipelineId=p.id;const c=p.counts||{};toast(`本批完成：成功 ${c.success||0} · 失败 ${c.failed||0}`);}lastObservedPipelineActive=active}
   async function fetchCurrentAccountsPage(){try{const size=accountPageSize>0?accountPageSize:500,flt=$('#accountFilter').value||'all',q=$('#accountSearch').value.trim();const qs=new URLSearchParams({page:String(accountPage),size:String(size),filter:flt,q});const j=await api(`/api/accounts?${qs.toString()}`);const items=Array.isArray(j.items)?j.items:[];if(items.length&&accountRows.length){const byId=new Map(accountRows.map(a=>[String(a.id),a]));items.forEach(item=>byId.set(String(item.id),item));accountRows=Array.from(byId.values())}else if(items.length){accountRows=items}if(j.counts)serverCounts=j.counts;renderAccounts(accountRows,accountsAvailable)}catch(_e){await refresh(true)}}
-  async function pollStatus(){try{const headers={};if(lastStatusEtag)headers['If-None-Match']=lastStatusEtag;const resp=await fetch('/api/status',{headers});if(resp.status===304){$('#syncStatus').textContent=`自动同步 · ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;if(accountRows.some(accountIsActive))renderAccounts(accountRows,accountsAvailable);return}if(!resp.ok)throw new Error(`HTTP ${resp.status}`);const etag=resp.headers.get('ETag');if(etag){lastStatusEtag=etag;lastOverviewEtag=etag}const j=await resp.json(),codex=j.codex&&typeof j.codex==='object'?j.codex:{available:false,reason:'运行状态未知'},runtime=j.runtime_config&&typeof j.runtime_config==='object'?j.runtime_config:{},previousTimelineActive=timelineLastPipelineActive;accountCooldownMap=j.cooldown_retries&&typeof j.cooldown_retries==='object'?j.cooldown_retries:{};pipelineState=j.pipeline&&typeof j.pipeline==='object'?j.pipeline:null;pipelineMaxConcurrency=clampInteger(runtime.pipeline_max_concurrency,1,20,10);$('#pipelineConcurrency').max=String(pipelineMaxConcurrency);timelineLastPipelineActive=pipelineIsActive();overviewLoaded=true;if(timelineLastPipelineActive&&pipelineState){document.title=`[${pipelineState.completed||0}/${pipelineState.total||0}] Codex 登录与凭证管理`}else{document.title='Codex 登录与凭证管理'}const readiness=$('#readinessStatus');readiness.className=`runtime-chip ${codex.available?'ready':'unavailable'}`;readiness.innerHTML=`<span class="runtime-dot"></span>${esc(codex.available?'OAuth 登录已就绪':('尚未就绪：'+(codex.reason||'请完成配置')))}`;$('#syncStatus').textContent=`自动同步 · ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;const activeJobs=Array.isArray(j.active_jobs)?j.active_jobs:[];if(activeJobs.length&&accountRows.length){const jobByEmail=new Map(activeJobs.map(jb=>[String(jb.email||'').toLowerCase(),jb]));accountRows.forEach(acc=>{const jb=jobByEmail.get(String(acc.email||'').toLowerCase());if(jb){acc.codex_status=jb.status;acc.codex_message=jb.message||acc.codex_message;acc.updated_at=jb.updated_at||acc.updated_at;acc.recent_task={...(acc.recent_task||{}),...jb}}})}const countsKey=JSON.stringify(j.counts||{});const countsChanged=!!lastStatusCountsKey&&countsKey!==lastStatusCountsKey;lastStatusCountsKey=countsKey;serverCounts=j.counts||serverCounts;if(countsChanged){if((j.counts&&j.counts.total||0)>200){await fetchCurrentAccountsPage()}else{await refresh(true)}}else{renderAccounts(accountRows,!!codex.available);renderPipeline(pipelineState)}if(currentView==='logs'&&previousTimelineActive!==null&&previousTimelineActive!==timelineLastPipelineActive)scheduleTimelineRefresh()}catch(_e){await refresh()}}
+  async function pollStatus(){try{const headers={};if(lastStatusEtag)headers['If-None-Match']=lastStatusEtag;const resp=await fetch('/api/status',{headers});if(resp.status===304){$('#syncStatus').textContent=`自动同步 · ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;if(accountRows.some(accountIsActive))renderAccounts(accountRows,accountsAvailable);return}if(!resp.ok)throw new Error(`HTTP ${resp.status}`);const etag=resp.headers.get('ETag');if(etag){lastStatusEtag=etag;lastOverviewEtag=etag}const j=await resp.json(),codex=j.codex&&typeof j.codex==='object'?j.codex:{available:false,reason:'运行状态未知'},runtime=j.runtime_config&&typeof j.runtime_config==='object'?j.runtime_config:{},previousTimelineActive=timelineLastPipelineActive;accountCooldownMap=j.cooldown_retries&&typeof j.cooldown_retries==='object'?j.cooldown_retries:{};pipelineState=j.pipeline&&typeof j.pipeline==='object'?j.pipeline:null;pipelineMaxConcurrency=clampInteger(runtime.pipeline_max_concurrency,1,20,10);$('#pipelineConcurrency').max=String(pipelineMaxConcurrency);timelineLastPipelineActive=pipelineIsActive();overviewLoaded=true;if(timelineLastPipelineActive&&pipelineState){document.title=`[${pipelineState.completed||0}/${pipelineState.total||0}] Codex 登录与凭证管理`}else{document.title='Codex 登录与凭证管理'}const readiness=$('#readinessStatus');readiness.className=`runtime-chip ${codex.available?'ready':'unavailable'}`;readiness.innerHTML=`<span class="runtime-dot"></span>${esc(codex.available?'OAuth 登录已就绪':('尚未就绪：'+(codex.reason||'请完成配置')))}`;$('#syncStatus').textContent=`自动同步 · ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;const activeJobs=Array.isArray(j.active_jobs)?j.active_jobs:[];if(accountRows.some(acc=>emailOtpRequest(acc)&&!activeJobs.some(job=>job.id===acc.recent_task.id))){await refresh(true);return}if(activeJobs.length&&accountRows.length){const jobByEmail=new Map(activeJobs.map(jb=>[String(jb.email||'').toLowerCase(),jb]));accountRows.forEach(acc=>{const jb=jobByEmail.get(String(acc.email||'').toLowerCase());if(jb){acc.codex_status=jb.status;acc.codex_message=jb.message||acc.codex_message;acc.updated_at=jb.updated_at||acc.updated_at;acc.recent_task={...(acc.recent_task||{}),...jb}}})}const countsKey=JSON.stringify(j.counts||{});const countsChanged=!!lastStatusCountsKey&&countsKey!==lastStatusCountsKey;lastStatusCountsKey=countsKey;serverCounts=j.counts||serverCounts;if(countsChanged){if((j.counts&&j.counts.total||0)>200){await fetchCurrentAccountsPage()}else{await refresh(true)}}else{renderAccounts(accountRows,!!codex.available);renderPipeline(pipelineState)}if(currentView==='logs'&&previousTimelineActive!==null&&previousTimelineActive!==timelineLastPipelineActive)scheduleTimelineRefresh()}catch(_e){await refresh()}}
   let sseSource=null,sseConnected=false;
   function stopSseStream(){if(sseSource){try{sseSource.close()}catch(_e){}sseSource=null}sseConnected=false}
   function startSseStream(){if(typeof EventSource==='undefined'||document.hidden||sseSource)return;try{const es=new EventSource('/api/events');sseSource=es;es.onopen=()=>{sseConnected=true};es.addEventListener('status',ev=>{sseConnected=true;try{const msg=JSON.parse(ev.data||'{}');if(msg&&msg.etag&&msg.etag!==lastStatusEtag){pollStatus();checkPipelineCompletionHook()}}catch(_e){}});es.onerror=()=>{sseConnected=false}}catch(_e){sseConnected=false}}

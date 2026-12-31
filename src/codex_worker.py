@@ -16,6 +16,7 @@ _SENSITIVE_TRANSPORT_LOGGERS = (
     "requests.packages.urllib3",
     "httpcore",
     "httpx",
+    "selenium.webdriver.remote.remote_connection",
 )
 
 
@@ -89,7 +90,25 @@ class _StageForwardHandler(logging.Handler):
                 return
 
 
-def worker_main(settings, task_queue, result_queue) -> None:
+def _manual_email_otp_provider(task: dict, result_queue, otp_receiver):
+    """在当前进程保留 OAuth 会话，通过专用管道等待本轮的人工输入。"""
+    email = str(task["mailbox"]["email"]).strip().casefold()
+    dispatch_id = task["dispatch_id"]
+
+    def get_otp(target_email: str, after_ts: float) -> str:
+        """只接受当前派发的回复，停止时中断等待，不把验证码写到日志或结果队列。"""
+        if target_email.strip().casefold() != email:
+            raise RuntimeError("验证码请求邮箱与登录账号不一致")
+        result_queue.put({"kind": "email_otp_required", "dispatch_id": dispatch_id})
+        reply_id, code = otp_receiver.recv()
+        if reply_id != dispatch_id or not code:
+            raise RuntimeError("已停止等待邮箱验证码")
+        return code
+
+    return get_otp
+
+
+def worker_main(settings, task_queue, result_queue, otp_receiver=None) -> None:
     """Long-lived, single-task worker process isolating upstream module globals."""
 
     root_logger = logging.getLogger()
@@ -152,7 +171,10 @@ def worker_main(settings, task_queue, result_queue) -> None:
             else:
                 os.environ.pop("CODEX_ASSIGNED_PROXY", None)
             try:
-                codex_result = run_codex_only(settings, mailbox, reauth=reauth)
+                options = {}
+                if mailbox.get("source") == "password_totp" and otp_receiver is not None:
+                    options["manual_email_otp"] = _manual_email_otp_provider(task, result_queue, otp_receiver)
+                codex_result = run_codex_only(settings, mailbox, reauth=reauth, **options)
             finally:
                 for key in list(os.environ.keys()):
                     if key not in env_snapshot:

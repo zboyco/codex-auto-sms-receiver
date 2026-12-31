@@ -101,6 +101,7 @@ class CodexJobManager:
         self._task_queue = None
         self._result_queue = None
         self._workers: list[Any] = []
+        self._otp_senders: dict[int, Any] = {}
         self._active_dispatches: dict[str, dict[str, Any]] = {}
         self._pipeline_threads: dict[str, threading.Thread] = {}
         self._pipeline_mailboxes: dict[str, dict[str, dict[str, Any]]] = {}
@@ -330,6 +331,13 @@ class CodexJobManager:
 
     def _public_job(self, item: dict) -> dict:
         row = deepcopy(item)
+        # 只有活跃派发能接收验证码。请求标识不写入任务快照，重试和重启后自动失效。
+        if row.get("status") == "running":
+            row["email_otp_request_id"] = next(
+                (active["email_otp_request_id"] for active in self._active_dispatches.values()
+                 if active["job_id"] == row.get("id") and active.get("email_otp_request_id")),
+                "",
+            )
         row.pop("mailbox_imported_at", None)
         current_log = row.pop("log_path", None)
         log_paths = row.pop("log_paths", [])
@@ -657,10 +665,15 @@ class CodexJobManager:
 
         with self._lock:
             self._workers = [worker for worker in self._workers if worker.is_alive()]
+            live_pids = {worker.pid for worker in self._workers}
+            for pid in self._otp_senders.keys() - live_pids:
+                self._otp_senders.pop(pid).close()
             if self._task_queue is None:
                 self._task_queue = self._mp_context.Queue()
                 self._result_queue = self._mp_context.Queue()
             while len(self._workers) < count:
+                # 任务队列由多个进程竞争读取，人工输入必须单独发回持有登录会话的进程。
+                receiver, sender = self._mp_context.Pipe(duplex=False)
                 worker = self._mp_context.Process(
                     target=worker_main,
                     args=(
@@ -670,12 +683,41 @@ class CodexJobManager:
                         ),
                         self._task_queue,
                         self._result_queue,
+                        receiver,
                     ),
                     name=f"codex-worker-{len(self._workers) + 1}",
                     daemon=True,
                 )
                 worker.start()
+                receiver.close()
+                self._otp_senders[worker.pid] = sender
                 self._workers.append(worker)
+
+    def submit_email_otp(self, job_id: str, request_id: str, code: str) -> bool:
+        """原子消费一次验证请求，拒绝串号、重复提交以及超时或已停止的任务。"""
+        if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
+            raise ValueError("请输入 6 位数字邮箱验证码")
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if (
+                not request_id or not job or job.get("status") != "running"
+                or job.get("stop_requested") or _parse_time(job.get("attempt_deadline_at")) <= time.time()
+            ):
+                return False
+            for dispatch_id, active in self._active_dispatches.items():
+                if active["job_id"] != job_id or active.get("email_otp_request_id") != request_id:
+                    continue
+                sender = self._otp_senders.get(active["worker_pid"])
+                if sender is None:
+                    return False
+                try:
+                    sender.send((dispatch_id, code))
+                except OSError:
+                    return False
+                active.pop("email_otp_request_id")
+                job.update(stage="正在验证邮箱验证码", message="已提交邮箱验证码，等待验证结果")
+                return True
+            return False
 
     def _terminate_worker(self, worker_pid: int | None) -> bool:
         """Terminate one timed-out worker and remove it from the live pool."""
@@ -783,6 +825,9 @@ class CodexJobManager:
             "phone_otp", "phone-otp", "手机验证", "手机号验证", "短信验证码",
         )):
             return "phone_verification_required", False, 0
+        if "等待手动输入邮箱验证码超时" in text:
+            # 未及时填码与网络、代理无关，避免自动登录重新触发邮件。
+            return "manual_email_otp_timeout", False, 0
         if "任务执行超时" in text or "单次执行超过" in text:
             return "task_timeout", True, 15
         if "等待通用 api 验证码超时" in text:
@@ -1126,6 +1171,19 @@ class CodexJobManager:
                     needs_worker_replenish = True
                 for dispatch_id, active in list(inflight.items()):
                     active_job = self._jobs.get(str(active.get("job_id") or ""))
+                    if (active_job and active_job.get("status") == "running"
+                            and active_job.get("stop_requested") and active.get("email_otp_request_id")):
+                        sender = self._otp_senders.get(active["worker_pid"])
+                        if sender is not None:
+                            try:
+                                sender.send((dispatch_id, None))
+                            except OSError:
+                                pass
+                        active_job.update(
+                            status="stopped", stage="已停止", message="已停止等待邮箱验证码",
+                            attempt_deadline_at=None, attempt_finished_at=_now(), finished_at=_now(),
+                        )
+                        self._update_mailbox_status(active_job, status="stopped", message=active_job["message"])
                     if active_job is not None and str(active_job.get("status") or "") == "running":
                         continue
                     inflight.pop(dispatch_id, None)
@@ -1169,10 +1227,12 @@ class CodexJobManager:
                             "已终止本轮并释放执行槽位"
                         )
                     )
+                    if active.get("email_otp_request_id"):
+                        timeout_msg = "等待手动输入邮箱验证码超时，本轮已结束，请重新登录"
                     self._handle_result_locked(
                         job,
                         {
-                            "error_type": "TaskTimeoutError",
+                            "error_type": "" if active.get("email_otp_request_id") else "TaskTimeoutError",
                             "error": timeout_msg,
                         },
                         pipeline,
@@ -1216,12 +1276,8 @@ class CodexJobManager:
                         mailboxes[job["id"]],
                         timeout_seconds=timeout_seconds,
                     )
-                    inflight[dispatch_id] = {
-                        "job_id": job["id"],
-                        "started_ts": time.time(),
-                        "worker_pid": None,
-                        "force_driver": eff_driver,
-                    }
+                    inflight[dispatch_id] = self._active_dispatches[dispatch_id]
+                    inflight[dispatch_id].update(started_ts=time.time(), force_driver=eff_driver)
                     if is_cloak_job:
                         cloak_inflight += 1
                     dispatched_count += 1
@@ -1281,9 +1337,17 @@ class CodexJobManager:
                     continue
                 if str(response.get("kind") or "") == "started":
                     active["worker_pid"] = int(response.get("worker_pid") or 0) or None
-                    tracked = self._active_dispatches.get(dispatch_id)
-                    if tracked is not None:
-                        tracked["worker_pid"] = active["worker_pid"]
+                    continue
+                if response.get("kind") == "email_otp_required":
+                    with self._lock:
+                        job = self._jobs.get(active["job_id"])
+                        if job and job.get("status") == "running" and dispatch_id in self._active_dispatches:
+                            active["email_otp_request_id"] = uuid.uuid4().hex
+                            job.update(
+                                stage="等待邮箱验证码" if not active.get("otp_requested") else "邮箱验证未通过，请重新输入",
+                                message="请在账号清单中输入邮箱收到的 6 位验证码",
+                            )
+                            active["otp_requested"] = True
                     continue
                 if str(response.get("kind") or "") == "stage":
                     stage_text = str(response.get("stage") or "").strip()[:80]
@@ -1297,7 +1361,8 @@ class CodexJobManager:
                                 )
                     continue
                 inflight.pop(dispatch_id, None)
-                self._active_dispatches.pop(dispatch_id, None)
+                with self._lock:
+                    self._active_dispatches.pop(dispatch_id, None)
                 job_id = str(active.get("job_id") or "")
                 completed_batch.append((job_id, response))
             if completed_batch:

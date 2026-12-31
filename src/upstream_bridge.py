@@ -176,8 +176,9 @@ def run_codex_only(
     mailbox: dict,
     *,
     reauth: bool = False,
+    manual_email_otp: Callable | None = None,
 ) -> dict:
-    """只登录已有账号。保留 reauth 参数以兼容调度器的刷新任务。"""
+    """登录已有账号。仅密码 + TOTP 的追加邮箱验证使用人工输入回调。"""
 
     email = str(mailbox.get("email") or "").strip()
     if not email:
@@ -196,7 +197,7 @@ def run_codex_only(
         totp_secret = str(mailbox.get("totp_secret") or "")
         if not password or not totp_secret:
             raise ValueError("密码 + 2FA 账号缺少密码或 TOTP 密钥")
-        otp_provider = None
+        otp_provider = manual_email_otp
         totp_provider = lambda: current_totp(totp_secret)
         cleanup = lambda: None
     else:
