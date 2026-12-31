@@ -10,7 +10,9 @@ import threading
 import time
 import uuid
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -75,6 +77,66 @@ def _project_env(project_root: Path, name: str, default: str = "") -> str:
     return default
 
 
+@dataclass(eq=False)
+class _Worker:
+    """进程与管道一起创建和回收，同一时间只允许一个派发占用。"""
+
+    process: multiprocessing.Process
+    channel: Connection
+    reader: threading.Thread | None = None
+
+    def dispatch(self, task: dict, responses: queue.Queue) -> None:
+        """在调度锁之外收发数据，子进程卡在启动阶段时大消息也不会阻塞超时检测。"""
+        self.reader = threading.Thread(
+            target=self._exchange, args=(task, responses),
+            name=f"codex-dispatch-{task['dispatch_id'][:8]}", daemon=True,
+        )
+        try:
+            self.reader.start()
+        except (OSError, RuntimeError) as exc:
+            self.reader = None
+            responses.put({
+                "dispatch_id": task["dispatch_id"],
+                "worker_error": True,
+                "error_type": type(exc).__name__,
+                "error": "无法启动 Worker 通信线程，请检查系统可用资源",
+            })
+
+    def _exchange(self, task: dict, responses: queue.Queue) -> None:
+        """只向本次流水线的进程内队列转发回执，断开管道时立即结束本轮。"""
+        dispatch_id = task["dispatch_id"]
+        try:
+            self.channel.send(task)
+            while True:
+                response = self.channel.recv()
+                if not isinstance(response, dict) or response.get("dispatch_id") != dispatch_id:
+                    raise ValueError("Worker 回执与派发不匹配")
+                responses.put(response)
+                if response.get("kind") not in {"started", "stage", "email_otp_required"}:
+                    return
+        except (EOFError, OSError, ValueError, TypeError) as exc:
+            responses.put({
+                "dispatch_id": dispatch_id,
+                "worker_error": True,
+                "error_type": type(exc).__name__,
+                "error": "Worker 进程退出或通信中断，本轮已结束",
+            })
+
+    def close(self) -> None:
+        """先结束子进程以唤醒阻塞的收发线程，再释放本进程的管道和进程句柄。"""
+        if self.process.is_alive():
+            self.process.terminate()
+            self.process.join(timeout=2)
+            if self.process.is_alive():
+                self.process.kill()
+                self.process.join(timeout=2)
+        if self.reader is not None:
+            self.reader.join(timeout=1)
+        self.channel.close()
+        if not self.process.is_alive():
+            self.process.close()
+
+
 class CodexJobManager:
     """Persistent batch scheduler for existing-account Codex OAuth jobs."""
 
@@ -98,10 +160,7 @@ class CodexJobManager:
         self._log_dir = Path(getattr(settings, "log_dir", settings.project_root / "logs"))
         self._state_path = self._data_dir / "pipeline-state.json"
         self._mp_context = multiprocessing.get_context("spawn")
-        self._task_queue = None
-        self._result_queue = None
-        self._workers: list[Any] = []
-        self._otp_senders: dict[int, Any] = {}
+        self._workers: list[_Worker] = []
         self._active_dispatches: dict[str, dict[str, Any]] = {}
         self._pipeline_threads: dict[str, threading.Thread] = {}
         self._pipeline_mailboxes: dict[str, dict[str, dict[str, Any]]] = {}
@@ -660,82 +719,87 @@ class CodexJobManager:
         self._launch_pipeline_thread(pipeline_id, job_mailboxes)
         return public
 
-    def _ensure_workers(self, count: int) -> None:
+    def _ensure_workers(self, count: int) -> list[_Worker]:
+        """补齐独立的进程与管道。调用方持有调度锁时可直接从返回的空闲进程中派发。"""
         from .codex_worker import WorkerSettings, worker_main
 
         with self._lock:
-            self._workers = [worker for worker in self._workers if worker.is_alive()]
-            live_pids = {worker.pid for worker in self._workers}
-            for pid in self._otp_senders.keys() - live_pids:
-                self._otp_senders.pop(pid).close()
-            if self._task_queue is None:
-                self._task_queue = self._mp_context.Queue()
-                self._result_queue = self._mp_context.Queue()
+            busy = {active["worker"] for active in self._active_dispatches.values()}
+            for worker in list(self._workers):
+                if worker not in busy and not worker.process.is_alive():
+                    self._retire_worker_locked(worker)
             while len(self._workers) < count:
-                # 任务队列由多个进程竞争读取，人工输入必须单独发回持有登录会话的进程。
-                receiver, sender = self._mp_context.Pipe(duplex=False)
-                worker = self._mp_context.Process(
+                parent, child = self._mp_context.Pipe()
+                process = self._mp_context.Process(
                     target=worker_main,
                     args=(
                         WorkerSettings(
                             project_root=Path(self.settings.project_root),
                             data_dir=self._data_dir,
                         ),
-                        self._task_queue,
-                        self._result_queue,
-                        receiver,
+                        child,
                     ),
                     name=f"codex-worker-{len(self._workers) + 1}",
                     daemon=True,
                 )
-                worker.start()
-                receiver.close()
-                self._otp_senders[worker.pid] = sender
-                self._workers.append(worker)
+                try:
+                    process.start()
+                except Exception:
+                    parent.close()
+                    raise
+                finally:
+                    # 父端不能保留子端的副本，否则进程突然退出时收不到 EOF。
+                    child.close()
+                self._workers.append(_Worker(process, parent))
+            return [worker for worker in self._workers if worker not in busy]
+
+    def _pending_email_otp_locked(self, job: dict, request_id: str) -> tuple[str, dict] | None:
+        """提交和取消须匹配同一个未过期的请求，防止旧页面操作后续轮次。"""
+        if (
+            not request_id or job.get("status") != "running" or job.get("stop_requested")
+            or _parse_time(job.get("attempt_deadline_at")) <= time.time()
+        ):
+            return None
+        for dispatch_id, active in self._active_dispatches.items():
+            if active["job_id"] == job["id"] and active.get("email_otp_request_id") == request_id:
+                return dispatch_id, active
+        return None
 
     def submit_email_otp(self, job_id: str, request_id: str, code: str) -> bool:
         """原子消费一次验证请求，拒绝串号、重复提交以及超时或已停止的任务。"""
         if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
             raise ValueError("请输入 6 位数字邮箱验证码")
         with self._lock:
-            job = self._jobs.get(job_id)
-            if (
-                not request_id or not job or job.get("status") != "running"
-                or job.get("stop_requested") or _parse_time(job.get("attempt_deadline_at")) <= time.time()
-            ):
+            job = self._jobs.get(job_id, {})
+            pending = self._pending_email_otp_locked(job, request_id)
+            if pending is None:
                 return False
-            for dispatch_id, active in self._active_dispatches.items():
-                if active["job_id"] != job_id or active.get("email_otp_request_id") != request_id:
-                    continue
-                sender = self._otp_senders.get(active["worker_pid"])
-                if sender is None:
-                    return False
-                try:
-                    sender.send((dispatch_id, code))
-                except OSError:
-                    return False
-                active.pop("email_otp_request_id")
-                job.update(stage="正在验证邮箱验证码", message="已提交邮箱验证码，等待验证结果")
-                return True
-            return False
+            dispatch_id, active = pending
+            try:
+                active["worker"].channel.send((dispatch_id, code))
+            except OSError:
+                return False
+            active.pop("email_otp_request_id")
+            job.update(stage="正在验证邮箱验证码", message="已提交邮箱验证码，等待验证结果")
+            return True
 
-    def _terminate_worker(self, worker_pid: int | None) -> bool:
-        """Terminate one timed-out worker and remove it from the live pool."""
+    def _stop_waiting_otp_locked(self, job: dict, dispatch_id: str) -> None:
+        """原子撤销本次输入并终止持有登录会话的进程，释放槽位且不触发重试。"""
+        active = self._active_dispatches.pop(dispatch_id)
+        self._retire_worker_locked(active["worker"])
+        now = _now()
+        job.update(
+            status="stopped", stage="已取消登录", message="已取消登录，停止等待邮箱验证码",
+            stop_requested=True, retryable=False, failure_code="", next_retry_at=None,
+            attempt_deadline_at=None, attempt_finished_at=now, finished_at=now,
+        )
+        self._update_mailbox_status(job, status="stopped", message=job["message"])
 
-        if not worker_pid:
-            return False
-        terminated = False
-        with self._lock:
-            for worker in list(self._workers):
-                if int(getattr(worker, "pid", 0) or 0) != int(worker_pid):
-                    continue
-                if worker.is_alive():
-                    worker.terminate()
-                    worker.join(timeout=2)
-                terminated = True
-                break
-            self._workers = [worker for worker in self._workers if worker.is_alive()]
-        return terminated
+    def _retire_worker_locked(self, worker: _Worker) -> None:
+        """在下一次派发前移除旧通道，避免迟到的回执或 PID 复用误伤新进程。"""
+        if worker in self._workers:
+            self._workers.remove(worker)
+            worker.close()
 
     def _configured_proxy_pool(self) -> list[str]:
         from .proxy_health import parse_proxy_pool
@@ -751,8 +815,11 @@ class CodexJobManager:
         job: dict[str, Any],
         mailbox: dict[str, Any],
         *,
+        worker: _Worker,
+        responses: queue.Queue,
         timeout_seconds: int,
     ) -> str:
+        """先登记本次派发的唯一归属，接单确认仅用于区分启动和执行超时。"""
         job["attempt"] = int(job.get("attempt") or 0) + 1
         attempt = int(job["attempt"])
         log_path = self._log_dir / (
@@ -796,7 +863,14 @@ class CodexJobManager:
                 else f"流水线执行中（第 {attempt}/{job['max_attempts']} 次）"
             ),
         )
-        self._task_queue.put(
+        self._active_dispatches[dispatch_id] = {
+            "pipeline_id": str(job.get("pipeline_id") or ""),
+            "job_id": str(job.get("id") or ""),
+            "worker": worker,
+            "acknowledged": False,
+            "started_ts": time.monotonic(),
+        }
+        worker.dispatch(
             {
                 "dispatch_id": dispatch_id,
                 "job_id": job["id"],
@@ -806,13 +880,9 @@ class CodexJobManager:
                 "reauth": bool(job.get("reauth")),
                 "force_driver": str(job.get("force_driver") or ""),
                 "assigned_proxy": str(job.get("assigned_proxy") or ""),
-            }
+            },
+            responses,
         )
-        self._active_dispatches[dispatch_id] = {
-            "pipeline_id": str(job.get("pipeline_id") or ""),
-            "job_id": str(job.get("id") or ""),
-            "worker_pid": None,
-        }
         return dispatch_id
 
     @staticmethod
@@ -995,7 +1065,10 @@ class CodexJobManager:
             self._update_mailbox_status(job, status=status, message=message[:500])
             return
 
-        failure_code, retryable, minimum_delay = self._failure_info(message, status, http_status)
+        if response.get("worker_error") and error_type != "TaskTimeoutError":
+            failure_code, retryable, minimum_delay = "worker_unavailable", True, 5
+        else:
+            failure_code, retryable, minimum_delay = self._failure_info(message, status, http_status)
         if failure_code == "phone_verification_required":
             message = "登录需要手机验证，已停止。请在官方页面完成验证后重新登录。"
 
@@ -1020,7 +1093,7 @@ class CodexJobManager:
                         )
             else:
                 pipeline["consecutive_proxy_errors"] = 0
-        if assigned_proxy and (
+        if assigned_proxy and not response.get("worker_error") and (
             failure_code
             in {
                 "proxy_cf_403",
@@ -1121,7 +1194,11 @@ class CodexJobManager:
         self._update_mailbox_status(job, status="failed", message=message[:500])
 
     def _run_pipeline(self, pipeline_id: str, mailboxes: dict[str, dict[str, Any]]) -> None:
+        """调度本批任务。各批独立接收回执，强制停止后的旧线程不能取走下一批的消息。"""
         inflight: dict[str, dict[str, Any]] = {}
+        responses: queue.Queue = queue.Queue()
+        spawn_failures = 0
+        next_spawn_at = 0.0
         with self._lock:
             pipeline = self._pipelines.get(pipeline_id)
             if pipeline is None:
@@ -1133,9 +1210,6 @@ class CodexJobManager:
             self._persist_locked()
 
         while True:
-            timed_out_worker_pids: list[int] = []
-            needs_worker_replenish = False
-            desired_workers = 1
             pipeline_finished = False
             with self._lock:
                 pipeline = self._pipelines.get(pipeline_id)
@@ -1167,60 +1241,33 @@ class CodexJobManager:
                             changed = True
 
                 now_ts = time.time()
-                if any(not worker.is_alive() for worker in self._workers):
-                    needs_worker_replenish = True
                 for dispatch_id, active in list(inflight.items()):
                     active_job = self._jobs.get(str(active.get("job_id") or ""))
                     if (active_job and active_job.get("status") == "running"
                             and active_job.get("stop_requested") and active.get("email_otp_request_id")):
-                        sender = self._otp_senders.get(active["worker_pid"])
-                        if sender is not None:
-                            try:
-                                sender.send((dispatch_id, None))
-                            except OSError:
-                                pass
-                        active_job.update(
-                            status="stopped", stage="已停止", message="已停止等待邮箱验证码",
-                            attempt_deadline_at=None, attempt_finished_at=_now(), finished_at=_now(),
-                        )
-                        self._update_mailbox_status(active_job, status="stopped", message=active_job["message"])
+                        self._stop_waiting_otp_locked(active_job, dispatch_id)
                     if active_job is not None and str(active_job.get("status") or "") == "running":
                         continue
                     inflight.pop(dispatch_id, None)
                     self._active_dispatches.pop(dispatch_id, None)
                     changed = True
-                busy_worker_pids = {
-                    int(item.get("worker_pid") or 0)
-                    for item in inflight.values()
-                    if int(item.get("worker_pid") or 0)
-                }
                 for dispatch_id, active in list(inflight.items()):
-                    elapsed = now_ts - float(active.get("started_ts") or now_ts)
-                    worker_pid = int(active.get("worker_pid") or 0)
-                    startup_stalled = (not worker_pid) and elapsed >= startup_timeout_seconds
+                    elapsed = time.monotonic() - active["started_ts"]
+                    startup_stalled = not active["acknowledged"] and elapsed >= startup_timeout_seconds
                     if not startup_stalled and elapsed < timeout_seconds:
                         continue
                     inflight.pop(dispatch_id, None)
                     self._active_dispatches.pop(dispatch_id, None)
                     job = self._jobs.get(str(active.get("job_id") or ""))
-                    if worker_pid:
-                        timed_out_worker_pids.append(worker_pid)
-                    elif startup_stalled:
-                        idle_pids = [
-                            int(getattr(w, "pid", 0) or 0)
-                            for w in self._workers
-                            if int(getattr(w, "pid", 0) or 0) not in busy_worker_pids
-                        ]
-                        target_pids = (
-                            idle_pids
-                            if idle_pids
-                            else [int(getattr(w, "pid", 0) or 0) for w in self._workers]
-                        )
-                        timed_out_worker_pids.extend(pid for pid in target_pids if pid)
+                    logging.getLogger(__name__).warning(
+                        "Worker 超时，回收进程与管道 pid=%s dispatch=%s acknowledged=%s elapsed=%.1fs",
+                        active["worker"].process.pid, dispatch_id[:8], active["acknowledged"], elapsed,
+                    )
+                    self._retire_worker_locked(active["worker"])
                     if job is None or str(job.get("status") or "") != "running":
                         continue
                     timeout_msg = (
-                        f"任务执行超时：Worker 启动 {startup_timeout_seconds} 秒内未响应，已自动重建进程重试"
+                        f"任务执行超时：Worker 启动 {startup_timeout_seconds} 秒内未响应，已回收该进程和通信管道"
                         if startup_stalled
                         else (
                             f"任务执行超时：单次执行超过 {timeout_seconds} 秒，"
@@ -1234,6 +1281,7 @@ class CodexJobManager:
                         {
                             "error_type": "" if active.get("email_otp_request_id") else "TaskTimeoutError",
                             "error": timeout_msg,
+                            "worker_error": not active["acknowledged"],
                         },
                         pipeline,
                     )
@@ -1249,7 +1297,27 @@ class CodexJobManager:
                     )
                 ]
                 ready.sort(key=lambda item: (str(item.get("next_retry_at") or ""), str(item.get("created_at") or "")))
-                slots = max(0, int(pipeline.get("concurrency") or 1) - len(inflight))
+                slots = max(0, desired_workers - len(inflight))
+                available = []
+                if ready and slots and time.monotonic() >= next_spawn_at:
+                    try:
+                        available = self._ensure_workers(desired_workers)[:slots]
+                        spawn_failures = 0
+                    except (OSError, RuntimeError) as exc:
+                        # 补进程失败不能让调度线程退出，也不应消耗尚未派发的任务次数。
+                        spawn_failures += 1
+                        logging.getLogger(__name__).warning(
+                            "Worker 创建失败 pipeline=%s count=%d error=%s",
+                            pipeline_id[:8], spawn_failures, type(exc).__name__,
+                        )
+                        if spawn_failures >= 3:
+                            pipeline.update(
+                                status="paused", pause_requested=True, paused_at=_now(),
+                                circuit_breaker_reason="连续 3 次无法创建 Worker，请检查系统可用资源后继续流水线",
+                            )
+                            spawn_failures = 0
+                            changed = True
+                        next_spawn_at = time.monotonic() + spawn_failures
                 default_driver = _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol").strip().lower()
                 has_cloak_license = bool(
                     _project_env(self.settings.project_root, "CLOAK_LICENSE_KEY", "").strip()
@@ -1261,9 +1329,8 @@ class CodexJobManager:
                     for active in inflight.values()
                     if (str(active.get("force_driver") or "").strip().lower() or default_driver) in {"cloak", "cloakbrowser"}
                 )
-                dispatched_count = 0
                 for job in ready:
-                    if dispatched_count >= slots:
+                    if not available:
                         break
                     if pipeline.get("stop_requested") or pipeline.get("pause_requested"):
                         break
@@ -1274,13 +1341,14 @@ class CodexJobManager:
                     dispatch_id = self._dispatch_locked(
                         job,
                         mailboxes[job["id"]],
+                        worker=available.pop(),
+                        responses=responses,
                         timeout_seconds=timeout_seconds,
                     )
                     inflight[dispatch_id] = self._active_dispatches[dispatch_id]
-                    inflight[dispatch_id].update(started_ts=time.time(), force_driver=eff_driver)
+                    inflight[dispatch_id]["force_driver"] = eff_driver
                     if is_cloak_job:
                         cloak_inflight += 1
-                    dispatched_count += 1
                     changed = True
                 jobs = [self._jobs[job_id] for job_id in job_ids if job_id in self._jobs]
                 all_terminal = bool(jobs) and all(job.get("status") in self._TERMINAL_JOBS for job in jobs)
@@ -1308,77 +1376,62 @@ class CodexJobManager:
                             min_interval_seconds=10.0,
                         )
 
-            if timed_out_worker_pids:
-                for worker_pid in set(timed_out_worker_pids):
-                    self._terminate_worker(worker_pid)
-                self._ensure_workers(desired_workers)
-            elif needs_worker_replenish and not pipeline_finished:
-                self._ensure_workers(desired_workers)
             if pipeline_finished:
                 return
 
             try:
-                first_response = self._result_queue.get(timeout=0.5)
+                first_response = responses.get(timeout=0.5)
             except queue.Empty:
                 continue
-            responses = [first_response]
-            while len(responses) < 32:
+            batch = [first_response]
+            while len(batch) < 32:
                 try:
-                    responses.append(self._result_queue.get_nowait())
+                    batch.append(responses.get_nowait())
                 except queue.Empty:
                     break
-            completed_batch: list[tuple[str, dict[str, Any]]] = []
-            for response in responses:
-                if not isinstance(response, dict):
-                    continue
-                dispatch_id = str(response.get("dispatch_id") or "")
-                active = inflight.get(dispatch_id)
-                if active is None:
-                    continue
-                if str(response.get("kind") or "") == "started":
-                    active["worker_pid"] = int(response.get("worker_pid") or 0) or None
-                    continue
-                if response.get("kind") == "email_otp_required":
-                    with self._lock:
-                        job = self._jobs.get(active["job_id"])
-                        if job and job.get("status") == "running" and dispatch_id in self._active_dispatches:
-                            active["email_otp_request_id"] = uuid.uuid4().hex
-                            job.update(
-                                stage="等待邮箱验证码" if not active.get("otp_requested") else "邮箱验证未通过，请重新输入",
-                                message="请在「本批执行清单」中输入邮箱收到的 6 位验证码",
-                            )
-                            active["otp_requested"] = True
-                    continue
-                if str(response.get("kind") or "") == "stage":
-                    stage_text = str(response.get("stage") or "").strip()[:80]
-                    if stage_text:
-                        with self._lock:
-                            running_job = self._jobs.get(str(active.get("job_id") or ""))
-                            if running_job is not None and str(running_job.get("status") or "") == "running":
-                                running_job["stage"] = stage_text
-                                running_job["message"] = (
-                                    f"{stage_text}（第 {running_job.get('attempt', 1)}/{running_job.get('max_attempts', 1)} 次）"
-                                )
-                    continue
-                inflight.pop(dispatch_id, None)
-                with self._lock:
-                    self._active_dispatches.pop(dispatch_id, None)
-                job_id = str(active.get("job_id") or "")
-                completed_batch.append((job_id, response))
-            if completed_batch:
-                with self._lock:
-                    pipeline = self._pipelines.get(pipeline_id)
-                    if pipeline is None:
+            with self._lock:
+                completed = False
+                for response in batch:
+                    dispatch_id = response["dispatch_id"]
+                    active = inflight.get(dispatch_id)
+                    if active is None or dispatch_id not in self._active_dispatches:
                         continue
-                    persisted = False
-                    for job_id, response in completed_batch:
-                        job = self._jobs.get(job_id)
-                        if job is None or str(job.get("status") or "") != "running":
-                            continue
-                        self._handle_result_locked(job, response, pipeline)
-                        persisted = True
-                    if persisted:
-                        self._persist_locked()
+                    job = self._jobs[active["job_id"]]
+                    kind = response.get("kind")
+                    if kind == "started":
+                        active["acknowledged"] = True
+                        continue
+                    if kind == "email_otp_required":
+                        active["email_otp_request_id"] = uuid.uuid4().hex
+                        job.update(
+                            stage="等待邮箱验证码" if not active.get("otp_requested") else "邮箱验证未通过，请重新输入",
+                            message="请在「本批执行清单」中输入邮箱收到的 6 位验证码",
+                        )
+                        active["otp_requested"] = True
+                        continue
+                    if kind == "stage":
+                        stage = str(response.get("stage") or "").strip()[:80]
+                        if stage:
+                            job["stage"] = stage
+                            job["message"] = f"{stage}（第 {job.get('attempt', 1)}/{job.get('max_attempts', 1)} 次）"
+                        continue
+
+                    inflight.pop(dispatch_id)
+                    self._active_dispatches.pop(dispatch_id)
+                    worker = active["worker"]
+                    if response.get("worker_error"):
+                        logging.getLogger(__name__).warning(
+                            "Worker 异常 pid=%s dispatch=%s acknowledged=%s error=%s",
+                            worker.process.pid, dispatch_id[:8], active["acknowledged"], response["error_type"],
+                        )
+                    # 强制切换浏览器的 Worker 在回执后自行退出，不能再向它派发下一轮。
+                    forced_driver = str(job.get("force_driver") or "").strip().lower()
+                    if response.get("worker_error") or forced_driver in {"cloak", "cloakbrowser"}:
+                        self._retire_worker_locked(worker)
+                    self._handle_result_locked(job, response, pipeline)
+                    completed = True
+                if completed:
+                    self._persist_locked()
 
     def pause_pipeline(self, pipeline_id: str) -> bool:
         """Pause future dispatches while allowing already-running jobs to finish."""
@@ -1395,16 +1448,20 @@ class CodexJobManager:
             self._persist_locked()
             return True
 
+    def _cancel_dispatches_locked(self, pipeline_id: str) -> None:
+        """只回收本批已派发的进程，包括尚未确认接单的进程，保留空闲进程。"""
+        for dispatch_id, active in list(self._active_dispatches.items()):
+            if active["pipeline_id"] == pipeline_id:
+                self._active_dispatches.pop(dispatch_id)
+                self._retire_worker_locked(active["worker"])
+
     def force_pause_pipeline(self, pipeline_id: str) -> dict[str, Any] | None:
         """Pause dispatch and fail every attempt that is running right now."""
 
-        worker_pids: list[int] = []
-        desired_workers = 1
         with self._lock:
             pipeline = self._pipelines.get(str(pipeline_id or ""))
             if not pipeline or str(pipeline.get("status") or "") not in {"queued", "running", "paused"}:
                 return None
-            desired_workers = int(pipeline.get("concurrency") or 1)
             now = _now()
             running_job_ids = {
                 str(job_id)
@@ -1438,28 +1495,9 @@ class CodexJobManager:
                     status="failed",
                     message="流水线强制暂停，运行中的账号已判定失败",
                 )
-            for dispatch_id, active in list(self._active_dispatches.items()):
-                if str(active.get("job_id") or "") not in running_job_ids:
-                    continue
-                worker_pid = int(active.get("worker_pid") or 0)
-                if worker_pid:
-                    worker_pids.append(worker_pid)
-                self._active_dispatches.pop(dispatch_id, None)
-            # A worker may not have acknowledged its dispatch yet. Since only one
-            # pipeline can be active, recycling the complete pool guarantees the
-            # force-pause has no orphaned network attempt.
-            if running_job_ids:
-                worker_pids.extend(
-                    int(getattr(worker, "pid", 0) or 0) for worker in self._workers
-                )
+            self._cancel_dispatches_locked(pipeline_id)
             self._persist_locked()
-            public = self._pipeline_public_locked(pipeline)
-
-        for worker_pid in set(worker_pids):
-            self._terminate_worker(worker_pid)
-        if running_job_ids:
-            self._ensure_workers(desired_workers)
-        return public
+            return self._pipeline_public_locked(pipeline)
 
     def set_pipeline_concurrency(self, pipeline_id: str, concurrency: int) -> dict[str, Any] | None:
         """Resize an active pipeline; already-running jobs are left untouched."""
@@ -1511,9 +1549,7 @@ class CodexJobManager:
             return True
 
     def stop_pipeline(self, pipeline_id: str) -> bool:
-        worker_pids: list[int] = []
-        force_kill = False
-        desired_workers = 1
+        """首次停止保留运行中任务的结果，二次停止立即回收本批占用的进程。"""
         with self._lock:
             pipeline = self._pipelines.get(str(pipeline_id or ""))
             if not pipeline or str(pipeline.get("status") or "") not in self._ACTIVE_PIPELINES:
@@ -1522,8 +1558,6 @@ class CodexJobManager:
             pipeline["pause_requested"] = False
             pipeline["stop_requested"] = True
             if already_stopping:
-                force_kill = True
-                desired_workers = int(pipeline.get("concurrency") or 1)
                 now = _now()
                 for job_id in pipeline.get("job_ids") or []:
                     job = self._jobs.get(str(job_id))
@@ -1543,13 +1577,7 @@ class CodexJobManager:
                             status="stopped",
                             message="已强制停止",
                         )
-                for dispatch_id, active in list(self._active_dispatches.items()):
-                    if str(active.get("pipeline_id") or "") == str(pipeline_id):
-                        wpid = int(active.get("worker_pid") or 0)
-                        if wpid:
-                            worker_pids.append(wpid)
-                        self._active_dispatches.pop(dispatch_id, None)
-                worker_pids.extend(int(getattr(w, "pid", 0) or 0) for w in self._workers)
+                self._cancel_dispatches_locked(pipeline_id)
                 pipeline["status"] = "stopped"
                 pipeline["finished_at"] = now
             else:
@@ -1560,18 +1588,20 @@ class CodexJobManager:
                         job["stop_requested"] = True
                         job["message"] = "已停止派发后续任务；再次点击可强制立即终止"
             self._persist_locked()
-        if force_kill:
-            for wpid in set(p for p in worker_pids if p):
-                self._terminate_worker(wpid)
-            self._ensure_workers(desired_workers)
         return True
 
-    def stop(self, job_id: str) -> bool:
+    def stop(self, job_id: str, *, request_id: str | None = None) -> bool:
+        """带请求标识时仅取消该次邮箱验证，其他调用保持原有单任务停止语义。"""
         with self._lock:
             job = self._jobs.get(str(job_id or ""))
             if not job or job.get("status") not in self._ACTIVE_JOBS:
                 return False
-            if job.get("status") in {"queued", "retry_wait"}:
+            if request_id is not None:
+                pending = self._pending_email_otp_locked(job, request_id)
+                if pending is None:
+                    return False
+                self._stop_waiting_otp_locked(job, pending[0])
+            elif job.get("status") in {"queued", "retry_wait"}:
                 job.update(
                     status="stopped",
                     stage="已停止",

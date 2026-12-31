@@ -57,9 +57,11 @@ _STAGE_MARKERS: tuple[tuple[str, str], ...] = (
 
 
 class _StageForwardHandler(logging.Handler):
-    def __init__(self, result_queue, dispatch_id: str, job_id: str, worker_thread: str):
+    """只转发当前任务的阶段信息，不传递原始日志。"""
+
+    def __init__(self, send, dispatch_id: str, job_id: str, worker_thread: str):
         super().__init__(level=logging.INFO)
-        self._result_queue = result_queue
+        self._send = send
         self._dispatch_id = dispatch_id
         self._job_id = job_id
         self._worker_thread = worker_thread
@@ -77,7 +79,7 @@ class _StageForwardHandler(logging.Handler):
             if marker in lowered and stage != self._last_stage:
                 self._last_stage = stage
                 try:
-                    self._result_queue.put_nowait(
+                    self._send(
                         {
                             "kind": "stage",
                             "dispatch_id": self._dispatch_id,
@@ -90,7 +92,7 @@ class _StageForwardHandler(logging.Handler):
                 return
 
 
-def _manual_email_otp_provider(task: dict, result_queue, otp_receiver):
+def _manual_email_otp_provider(task: dict, send, otp_receiver):
     """在当前进程保留 OAuth 会话，通过专用管道等待本轮的人工输入。"""
     email = str(task["mailbox"]["email"]).strip().casefold()
     dispatch_id = task["dispatch_id"]
@@ -99,7 +101,7 @@ def _manual_email_otp_provider(task: dict, result_queue, otp_receiver):
         """只接受当前派发的回复，停止时中断等待，不把验证码写到日志或结果队列。"""
         if target_email.strip().casefold() != email:
             raise RuntimeError("验证码请求邮箱与登录账号不一致")
-        result_queue.put({"kind": "email_otp_required", "dispatch_id": dispatch_id})
+        send({"kind": "email_otp_required", "dispatch_id": dispatch_id})
         reply_id, code = otp_receiver.recv()
         if reply_id != dispatch_id or not code:
             raise RuntimeError("已停止等待邮箱验证码")
@@ -108,8 +110,14 @@ def _manual_email_otp_provider(task: dict, result_queue, otp_receiver):
     return get_otp
 
 
-def worker_main(settings, task_queue, result_queue, otp_receiver=None) -> None:
-    """Long-lived, single-task worker process isolating upstream module globals."""
+def worker_main(settings, task_queue, result_queue=None, otp_receiver=None) -> None:
+    """单进程串行处理任务。调度器传入独立双向管道，兼容原有的队列调用方。"""
+
+    if result_queue is None:
+        receive, send = task_queue.recv, task_queue.send
+        otp_receiver = task_queue
+    else:
+        receive, send = task_queue.get, result_queue.put
 
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.DEBUG)
@@ -118,7 +126,10 @@ def worker_main(settings, task_queue, result_queue, otp_receiver=None) -> None:
     for logger_name in _SENSITIVE_TRANSPORT_LOGGERS:
         logging.getLogger(logger_name).setLevel(logging.WARNING)
     while True:
-        task = task_queue.get()
+        try:
+            task = receive()
+        except EOFError:
+            return
         if task is None:
             return
         dispatch_id = str(task.get("dispatch_id") or "")
@@ -126,21 +137,28 @@ def worker_main(settings, task_queue, result_queue, otp_receiver=None) -> None:
         attempt = int(task.get("attempt") or 1)
         mailbox = task.get("mailbox") if isinstance(task.get("mailbox"), dict) else {}
         log_path = Path(str(task.get("log_path") or ""))
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(log_path, encoding="utf-8")
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            handler = logging.FileHandler(log_path, encoding="utf-8")
+        except OSError as exc:
+            # 日志路径可能包含账号信息，只向调度器报告错误类型。
+            send({
+                "dispatch_id": dispatch_id,
+                "worker_error": True,
+                "error_type": type(exc).__name__,
+                "error": "Worker 无法创建任务日志，请检查日志目录权限和可用空间",
+            })
+            return
         handler.setLevel(logging.DEBUG)
         handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
         worker_thread = threading.current_thread().name
         handler.addFilter(lambda record, name=worker_thread: record.threadName == name)
-        stage_handler = _StageForwardHandler(result_queue, dispatch_id, job_id, worker_thread)
+        stage_handler = _StageForwardHandler(send, dispatch_id, job_id, worker_thread)
         root_logger.addHandler(handler)
         root_logger.addHandler(stage_handler)
         try:
-            # Report ownership before entering upstream network code.  The
-            # scheduler uses this PID to terminate only the worker whose
-            # current attempt exceeds the hard deadline, then provisions a
-            # replacement without disturbing other concurrent accounts.
-            result_queue.put(
+            # 确认接单后才进入上游网络流程。
+            send(
                 {
                     "kind": "started",
                     "dispatch_id": dispatch_id,
@@ -173,7 +191,7 @@ def worker_main(settings, task_queue, result_queue, otp_receiver=None) -> None:
             try:
                 options = {}
                 if mailbox.get("source") == "password_totp" and otp_receiver is not None:
-                    options["manual_email_otp"] = _manual_email_otp_provider(task, result_queue, otp_receiver)
+                    options["manual_email_otp"] = _manual_email_otp_provider(task, send, otp_receiver)
                 codex_result = run_codex_only(settings, mailbox, reauth=reauth, **options)
             finally:
                 for key in list(os.environ.keys()):
@@ -182,7 +200,7 @@ def worker_main(settings, task_queue, result_queue, otp_receiver=None) -> None:
                 for key, val in env_snapshot.items():
                     if os.environ.get(key) != val:
                         os.environ[key] = val
-            result_queue.put(
+            send(
                 {
                     "dispatch_id": dispatch_id,
                     "job_id": job_id,
@@ -192,7 +210,7 @@ def worker_main(settings, task_queue, result_queue, otp_receiver=None) -> None:
             )
         except Exception as exc:
             logging.getLogger(__name__).exception("Pipeline worker job failed")
-            result_queue.put(
+            send(
                 {
                     "dispatch_id": dispatch_id,
                     "job_id": job_id,

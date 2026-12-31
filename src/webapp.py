@@ -2444,7 +2444,15 @@ def create_app(
 
     @app.post("/api/codex-jobs/<job_id>/stop")
     def stop_codex_job(job_id: str):
-        if not codex_manager.stop(job_id):
+        """执行清单按本次邮箱请求取消登录，保留原有的无参数停止接口。"""
+        data = request.get_json(silent=True)
+        if isinstance(data, dict) and "request_id" in data:
+            request_id = data["request_id"]
+            if not isinstance(request_id, str) or not request_id.strip():
+                return jsonify({"ok": False, "error": "缺少邮箱验证请求标识"}), 400
+            if not codex_manager.stop(job_id, request_id=request_id):
+                return jsonify({"ok": False, "error": "本次邮箱验证已提交或已失效，请查看最新任务状态"}), 409
+        elif not codex_manager.stop(job_id):
             return jsonify({"ok": False, "error": "任务不存在或已经结束"}), 404
         return jsonify({"ok": True})
 

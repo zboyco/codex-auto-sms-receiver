@@ -177,7 +177,8 @@
       .pipeline-account-table.has-email-otp td:first-child,.pipeline-account-table.has-email-otp tr:not(.awaiting-email-otp) td:last-child{display:none}
       .pipeline-account-table.has-email-otp td:nth-child(n+4){grid-column:1/-1}
       .pipeline-account-table.has-email-otp .pipeline-account-email{white-space:normal;overflow-wrap:anywhere}
-      .account-email-otp input[type=text]{flex:1}
+      .account-email-otp{flex-wrap:wrap}
+      .account-email-otp input[type=text]{flex:1 0 110px}
       .account-email-otp button{min-height:38px}
       .account-meta{flex-wrap:wrap;max-width:100%;gap:5px}
       .account-actions{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;width:100%;white-space:normal}
@@ -1306,7 +1307,7 @@ function applyAccountVisibleRange(startId,endId,checked=true){const rows=filtere
 function pipelineScopeRunnableAccounts(){const scope=$('#pipelineScope').value;if(scope==='selected')return accountRows.filter(account=>managedAccountIds.has(String(account.id))&&accountIsRunnable(account));if(scope==='filtered')return filteredAccounts().filter(accountIsRunnable);if(scope==='batch')return accountRows.filter(account=>selectedAccountIds.has(String(account.id))&&accountIsRunnable(account));return accountRows.filter(account=>accountMatchesScope(account,scope))}
 function selectedRunnableAccounts(){return pipelineScopeRunnableAccounts().filter(account=>!pipelineExcludedAccountIds.has(String(account.id)))}
 function accountPipelineHistory(account){const email=String(account&&account.email||'').toLowerCase();return jobRows.filter(job=>String(job&&job.email||'').toLowerCase()===email)}
-function accountRiskProfile(account){const history=accountPipelineHistory(account),failures=history.filter(job=>['failed','deactivated'].includes(String(job.status||'').toLowerCase())),lastFailure=failures[0]||account&&account.recent_task||{},code=String(lastFailure.failure_code||'').toLowerCase(),ignored=new Set(['force_paused','service_restarted','service_restarted_paused','rate_limited','transient_network','transient_http','task_timeout']),direct=new Set(['deactivated','mailbox_missing','mailbox_unavailable']),meaningful=failures.filter(job=>!ignored.has(String(job.failure_code||'').toLowerCase())),high=accountStatus(account)==='deactivated'||direct.has(code)||meaningful.length>=2,warn=!high&&failures.length>0,reason=String(lastFailure.message||account&&account.codex_message||'').trim();return {high,warn,failures:failures.length,code,reason,label:high?'高风险':warn?'曾失败':'正常'}}
+function accountRiskProfile(account){const history=accountPipelineHistory(account),failures=history.filter(job=>['failed','deactivated'].includes(String(job.status||'').toLowerCase())),lastFailure=failures[0]||account&&account.recent_task||{},code=String(lastFailure.failure_code||'').toLowerCase(),ignored=new Set(['force_paused','service_restarted','service_restarted_paused','rate_limited','transient_network','transient_http','task_timeout','worker_unavailable']),direct=new Set(['deactivated','mailbox_missing','mailbox_unavailable']),meaningful=failures.filter(job=>!ignored.has(String(job.failure_code||'').toLowerCase())),high=accountStatus(account)==='deactivated'||direct.has(code)||meaningful.length>=2,warn=!high&&failures.length>0,reason=String(lastFailure.message||account&&account.codex_message||'').trim();return {high,warn,failures:failures.length,code,reason,label:high?'高风险':warn?'曾失败':'正常'}}
 function currentPipelineJobs(){if(!pipelineState||!pipelineState.id)return [];return jobRows.filter(job=>String(job.pipeline_id||'')===String(pipelineState.id))}
 // 同一验证请求复用表单节点，自动刷新或临时筛选时不把验证码复制到任务数据中。
 const pipelineOtpForms=new Map();
@@ -1429,29 +1430,37 @@ function emailOtpForm(job){
   form.dataset.emailOtp=emailOtpRequest(job);
   form.dataset.job=job.id;
   form.innerHTML=`<input type="text" autocomplete="one-time-code" inputmode="numeric" required maxlength="6" pattern="[0-9]{6}" placeholder="邮箱验证码" title="请输入 6 位数字邮箱验证码" aria-label="${esc(job.email)} 的邮箱验证码">
-    <button type="submit" class="primary">提交验证码</button>`;
+    <button type="submit" class="primary">提交验证码</button>
+    <button type="button" class="quiet-danger" data-cancel-login title="只取消当前账号的登录，不再重试">取消登录</button>`;
+  form.querySelector('[data-cancel-login]').onclick=()=>handleEmailOtp(form,true);
   return form;
 }
-// 提交期间禁用重复操作，成功和失效后均同步最新的验证请求。
-$('#pipelineAccountList').addEventListener('submit',async event=>{
-  const form=event.target.closest('form[data-email-otp]');
-  if(!form)return;
-  event.preventDefault();
-  const input=form.querySelector('input'),button=form.querySelector('button');
-  if(button.disabled)return;
-  input.disabled=button.disabled=true;
+// 仅锁定本行操作。取消时不验证输入框，也不发送输入内容。
+async function handleEmailOtp(form,cancel){
+  const input=form.querySelector('input');
+  if(input.disabled)return;
+  const payload={request_id:form.dataset.emailOtp};
+  if(!cancel)payload.code=input.value;
+  for(const control of form.elements)control.disabled=true;
   try{
-    await api(`/api/codex-jobs/${encodeURIComponent(form.dataset.job)}/email-otp`,{
-      method:'POST',body:JSON.stringify({request_id:form.dataset.emailOtp,code:input.value})
+    await api(`/api/codex-jobs/${encodeURIComponent(form.dataset.job)}/${cancel?'stop':'email-otp'}`,{
+      method:'POST',body:JSON.stringify(payload)
     });
     input.value='';
-    button.textContent='已提交';
-    toast('邮箱验证码已提交，正在验证');
+    form.querySelector(cancel?'[data-cancel-login]':'[type=submit]').textContent=cancel?'已取消':'已提交';
+    toast(cancel?'已取消当前账号的登录':'邮箱验证码已提交，正在验证');
   }catch(error){
-    input.disabled=button.disabled=false;
+    for(const control of form.elements)control.disabled=false;
     toast(error.message);
   }
   await refresh(true);
+}
+// 保留回车提交验证码的行为，取消按钮不参与表单提交。
+$('#pipelineAccountList').addEventListener('submit',event=>{
+  const form=event.target.closest('form[data-email-otp]');
+  if(!form)return;
+  event.preventDefault();
+  handleEmailOtp(form,false);
 });
 // 只在本批搜索隐藏了目标时清除搜索，不改变下方账号清单的筛选和页码。
 function focusEmailOtp(requestId){
@@ -1761,7 +1770,7 @@ $('#downloadAllLogs').onclick=()=>{if(confirm('日志可能包含账号标识和
   $('#proxyNodeList').onclick=e=>{const btn=e.target.closest('[data-proxy-remove]');if(!btn)return;const idx=Number(btn.dataset.proxyRemove);if(idx>=0&&idx<proxyPoolNodes.length){const removed=proxyPoolNodes.splice(idx,1)[0];delete proxyProbeMap[removed];syncInputFromProxyNodes();toast('已移除节点（点击下方保存生效）')}};
   $('#clearProxyPool').onclick=()=>{proxyPoolNodes=[];proxyProbeMap={};syncInputFromProxyNodes();$('#pruneDeadProxies').hidden=true;toast('已清空代理池（点击下方保存生效）')};
   $('#detectSystemProxy').onclick=async()=>{const btn=$('#detectSystemProxy'),hint=$('#proxyDetectHint');btn.disabled=true;hint.textContent='正在检测 Windows 系统代理……';try{const j=await api('/api/system/self-check');if(j.system_proxy){if(!proxyPoolNodes.includes(j.system_proxy))proxyPoolNodes.unshift(j.system_proxy);syncInputFromProxyNodes();hint.textContent=`已自动填入系统代理：${j.system_proxy}（请点击下方保存生效）`;toast('已检测到系统代理：'+j.system_proxy)}else{hint.textContent='未检测到开启的 Windows 系统代理。'}}catch(e){hint.textContent='检测失败：'+e.message}finally{btn.disabled=false}};
-  $('#retryRecoverableFailed').onclick=()=>{const recoverable=accountRows.filter(a=>{if(!accountIsRunnable(a)||!accountIsFailed(a))return false;const code=String((a.recent_task&&a.recent_task.failure_code)||'').toLowerCase(),msg=String(a.codex_message||(a.recent_task&&a.recent_task.message)||'').toLowerCase();return ['task_timeout','transient_network','transient_http','rate_limited','mailbox_otp_timeout'].includes(code)||/timeout|timed out|curl:|connection|proxy|rate_limit|邮箱验证码超时/.test(msg)});if(!recoverable.length){toast('当前没有可恢复的临时失败账号');return}selectedAccountIds.clear();recoverable.forEach(a=>selectedAccountIds.add(String(a.id)));$('#pipelineScope').value='batch';renderAccounts();renderPipeline(pipelineState);toast(`已将 ${recoverable.length} 个可恢复失败账号加入本批重试`)};
+  $('#retryRecoverableFailed').onclick=()=>{const recoverable=accountRows.filter(a=>{if(!accountIsRunnable(a)||!accountIsFailed(a))return false;const code=String((a.recent_task&&a.recent_task.failure_code)||'').toLowerCase(),msg=String(a.codex_message||(a.recent_task&&a.recent_task.message)||'').toLowerCase();return ['task_timeout','worker_unavailable','transient_network','transient_http','rate_limited','mailbox_otp_timeout'].includes(code)||/timeout|timed out|curl:|connection|proxy|rate_limit|邮箱验证码超时/.test(msg)});if(!recoverable.length){toast('当前没有可恢复的临时失败账号');return}selectedAccountIds.clear();recoverable.forEach(a=>selectedAccountIds.add(String(a.id)));$('#pipelineScope').value='batch';renderAccounts();renderPipeline(pipelineState);toast(`已将 ${recoverable.length} 个可恢复失败账号加入本批重试`)};
   function markConfigDirty(dirty=true,isDriver=false){configDirty=!!dirty;if(isDriver&&dirty)driverDirty=true;if(!dirty)driverDirty=false;const b=$('#configDirtyBadge');if(b)b.hidden=!configDirty}
   // 只显示当前选中的登录设置面板。
   function switchConfigTab(tab){
